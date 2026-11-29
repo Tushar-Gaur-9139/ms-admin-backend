@@ -26,6 +26,10 @@ class AdminCustomerController extends Controller
         $perPage = max(5, min(100, $request->integer('per_page', 10)));
 
         $query = Customer::query()
+            ->select('customers.*')
+            ->addSelect(['placed_orders_count' => DB::table('admin_orders')
+                ->selectRaw('count(*)')
+                ->whereColumn('admin_orders.customer_id', 'customers.id')])
             ->with('createdBy:id,name')
             ->search($search);
 

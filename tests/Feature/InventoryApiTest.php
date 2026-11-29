@@ -1,156 +1,166 @@
-<?php
+﻿<?php
 
+use App\Models\Brand;
+use App\Models\ItemDetail;
+use App\Models\Product;
+use App\Models\ProductModel;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 uses(RefreshDatabase::class);
 
-it('renames products and prevents deleting products mapped to companies', function (): void {
+beforeEach(function (): void {
     $this->actingAs(User::factory()->create(['role' => 'admin', 'is_active' => true]));
-
-    $product = $this->postJson('/api/v1/admin/inventory/appliance-types', ['name' => 'Room AC'])
-        ->assertCreated()
-        ->json('appliance_type');
-    $url = '/api/v1/admin/inventory/appliance-types/'.$product['id'];
-
-    $this->putJson($url, ['name' => 'Air Conditioner'])
-        ->assertOk()
-        ->assertJsonPath('appliance_type.name', 'Air Conditioner')
-        ->assertJsonPath('appliance_type.slug', 'room-ac');
-
-    $brandId = $this->postJson('/api/v1/admin/brands', [
-        'name' => 'Catalog Company',
-        'short_code' => 'CAT',
-        'appliance_type_ids' => [$product['id']],
-    ])->assertCreated()->json('brand.id');
-
-    $this->deleteJson($url)->assertUnprocessable();
-    $this->assertDatabaseHas('brand_appliances', ['brand_id' => $brandId, 'appliance_type_id' => $product['id']]);
-
-    $this->putJson('/api/v1/admin/brands/'.$brandId, ['appliance_type_ids' => []])->assertOk();
-    $this->deleteJson($url)->assertOk();
-    $this->assertDatabaseMissing('appliance_types', ['id' => $product['id']]);
 });
 
-it('accepts image uploads on company creation and multipart updates', function (): void {
+it('creates company-owned products and validates model numbers per product', function (): void {
+    $brandId = $this->postJson('/api/v1/admin/brands', ['name' => 'Catalog Company'])
+        ->assertCreated()->json('brand.id');
+
+    $productId = $this->postJson('/api/v1/admin/inventory/products', [
+        'brand_id' => $brandId,
+        'name' => 'Room AC',
+        'type' => 'AC',
+    ])->assertCreated()->assertJsonPath('product.brand_id', $brandId)->json('product.id');
+
+    $products = '/api/v1/admin/inventory/products';
+    $this->putJson($products.'/'.$productId, ['name' => 'Air Conditioner', 'type' => 'AC'])
+        ->assertOk()->assertJsonPath('product.name', 'Air Conditioner');
+    $this->getJson($products)->assertOk()->assertJsonPath('products.0.brand.id', $brandId);
+
+    $url = '/api/v1/admin/brands/'.$brandId.'/models';
+    $model = ['product_id' => $productId, 'model_number' => 'AC-100'];
+    $modelId = $this->postJson($url, $model)->assertCreated()->json('model.id');
+    $this->postJson($url, $model)->assertUnprocessable()->assertJsonValidationErrors('model_number');
+    $this->postJson($url, [...$model, 'product_id' => Product::factory()->create()->id])
+        ->assertUnprocessable()->assertJsonValidationErrors('product_id');
+
+    $otherProduct = Product::factory()->create(['brand_id' => $brandId]);
+    $this->postJson($url, [...$model, 'product_id' => $otherProduct->id])->assertCreated();
+    $this->getJson('/api/v1/admin/models')->assertOk()->assertJsonCount(2, 'models');
+
+    $this->deleteJson($products.'/'.$productId)->assertUnprocessable();
+    $this->deleteJson('/api/v1/admin/models/'.$modelId)->assertOk();
+    $this->deleteJson($products.'/'.$productId)->assertOk();
+    $this->assertSoftDeleted('products', ['id' => $productId]);
+});
+
+it('writes uploaded company logos to the logo field', function (): void {
     Storage::fake('public');
-    $this->actingAs(User::factory()->create(['role' => 'admin', 'is_active' => true]));
     $png = base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=');
+    $headers = ['Accept' => 'application/json'];
 
     $created = $this->post('/api/v1/admin/brands', [
         'name' => 'Uploaded Logo Company',
-        'short_code' => 'ULC',
         'logo' => UploadedFile::fake()->createWithContent('logo.png', $png),
-    ], ['Accept' => 'application/json'])->assertCreated();
+    ], $headers)->assertCreated();
 
     $id = $created->json('brand.id');
-    $originalUrl = $created->json('brand.logo_url');
+    $originalUrl = $created->json('brand.logo');
     Storage::disk('public')->assertExists('brand-logos/'.basename($originalUrl));
     expect($this->get($originalUrl)->assertOk()->assertHeader('X-Content-Type-Options', 'nosniff')->streamedContent())->toBe($png);
 
-    $replaced = $this->post("/api/v1/admin/brands/{$id}", [
+    $updatedUrl = $this->post('/api/v1/admin/brands/'.$id, [
         '_method' => 'PUT',
         'logo' => UploadedFile::fake()->createWithContent('replacement.png', $png),
-        'appliance_type_ids' => '',
-    ], ['Accept' => 'application/json'])->assertOk()->json('brand.logo_url');
+    ], $headers)->assertOk()->json('brand.logo');
 
-    expect($replaced)->not->toBe($originalUrl);
-    $this->assertDatabaseHas('brands', ['id' => $id, 'logo_url' => $replaced]);
-    Storage::disk('public')->assertExists('brand-logos/'.basename($replaced));
-});
+    expect($updatedUrl)->not->toBe($originalUrl);
+    $this->assertDatabaseHas('brands', ['id' => $id, 'logo' => $updatedUrl]);
+    Storage::disk('public')->assertExists('brand-logos/'.basename($updatedUrl));
 
-it('rejects invalid company logo files and keeps URL-only saves working', function (): void {
-    Storage::fake('public');
-    $this->actingAs(User::factory()->create(['role' => 'admin', 'is_active' => true]));
-    $brand = ['name' => 'URL Logo Company', 'short_code' => 'URL'];
-
-    $this->post('/api/v1/admin/brands', $brand + [
+    $this->post('/api/v1/admin/brands', [
+        'name' => 'Invalid Logo Company',
         'logo' => UploadedFile::fake()->createWithContent('logo.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>'),
-    ], ['Accept' => 'application/json'])->assertUnprocessable()->assertJsonValidationErrors('logo');
-
-    expect(Storage::disk('public')->allFiles())->toBe([]);
-    $url = 'https://example.test/logo.png';
-    $this->postJson('/api/v1/admin/brands', $brand + ['logo_url' => $url])
-        ->assertCreated()->assertJsonPath('brand.logo_url', $url);
+    ], $headers)->assertUnprocessable()->assertJsonValidationErrors('logo');
 });
 
-it('saves inventory classifications and rejects models from another company', function (): void {
-    $this->actingAs(User::factory()->create(['role' => 'admin', 'is_active' => true]));
-
-    $typeId = $this->postJson('/api/v1/admin/inventory/appliance-types', ['name' => 'Refrigerator'])
-        ->assertCreated()
-        ->json('appliance_type.id');
-    $categoryId = $this->postJson('/api/v1/admin/inventory/part-categories', [
-        'name' => 'Compressors',
-        'appliance_type_id' => $typeId,
-    ])->assertCreated()->json('part_category.id');
-
-    $brandId = $this->postJson('/api/v1/admin/brands', [
-        'name' => 'Test Appliances',
-        'short_code' => 'TEST',
-        'appliance_type_ids' => [$typeId],
-    ])->assertCreated()->json('brand.id');
-    $otherBrandId = $this->postJson('/api/v1/admin/brands', [
-        'name' => 'Other Appliances',
-        'short_code' => 'OTHER',
-        'appliance_type_ids' => [$typeId],
-    ])->assertCreated()->json('brand.id');
-
-    $model = ['model_number' => 'RF100', 'appliance_type_id' => $typeId];
-    $modelId = $this->postJson("/api/v1/admin/brands/{$brandId}/models", $model)
-        ->assertCreated()->json('model.id');
-    $otherModelId = $this->postJson("/api/v1/admin/brands/{$otherBrandId}/models", $model)
-        ->assertCreated()->json('model.id');
-
-    $this->putJson("/api/v1/admin/models/{$modelId}", [
-        'serial_number' => 'RF100-001',
-        'purchase_price' => 1200,
-        'sale_price' => 1500,
-    ])->assertOk()->assertJsonPath('model.purchase_price', '1200.00');
-
-    $this->getJson("/api/v1/admin/brands/{$brandId}/models?for_order=1&appliance_type_id={$typeId}")
-        ->assertOk()
-        ->assertJsonCount(1, 'models')
-        ->assertJsonPath('models.0.id', $modelId)
-        ->assertJsonPath('models.0.serial_number', 'RF100-001')
-        ->assertJsonPath('models.0.sale_price', '1500.00')
-        ->assertJsonMissingPath('models.0.purchase_price');
-
-    $part = [
-        'name' => 'Compressor',
-        'brand_id' => $brandId,
-        'appliance_type_id' => $typeId,
-        'part_category_id' => $categoryId,
-        'b2c_price' => 3000,
-        'b2b_price' => 2500,
+it('derives item ownership, filters stock, and rejects stale quantity updates', function (): void {
+    $model = ProductModel::factory()->create();
+    $otherBrand = Brand::factory()->create();
+    $base = '/api/v1/admin/inventory';
+    $data = [
+        'model_id' => $model->id,
+        'brand_id' => $otherBrand->id,
+        'name' => 'Air Filter',
+        'sku' => 'FILTER-1',
+        'buy_price' => '30.25',
+        'sell_price' => '50.00',
+        'quantity' => 4,
     ];
 
-    $this->postJson('/api/v1/admin/inventory', $part + ['compatible_model_ids' => [$otherModelId]])
-        ->assertUnprocessable()->assertJsonValidationErrors('compatible_model_ids.0');
-    $this->postJson('/api/v1/admin/inventory', $part + ['compatible_model_ids' => [$modelId]])
-        ->assertCreated();
+    $itemId = $this->postJson($base, $data)->assertCreated()
+        ->assertJsonPath('item.brand_id', $model->brand_id)
+        ->assertJsonPath('item.product_id', $model->product_id)
+        ->assertJsonPath('item.sell_price', '50.00')
+        ->json('item.id');
 
-    $this->getJson('/api/v1/admin/inventory')
-        ->assertOk()
-        ->assertJsonPath('appliance_types.0.id', $typeId)
-        ->assertJsonPath('part_categories.0.id', $categoryId)
-        ->assertJsonPath('parts.0.compatible_models.0.model_number', 'RF100');
+    $this->postJson($base, $data)->assertUnprocessable()->assertJsonValidationErrors('sku');
+    $this->getJson($base.'?search=FILTER-1&stock=in')
+        ->assertOk()->assertJsonPath('items.data.0.id', $itemId);
+    $this->patchJson($base.'/'.$itemId.'/stock', ['quantity' => 0, 'expected_quantity' => 4])
+        ->assertOk()->assertJsonPath('item.quantity', 0);
+    $this->patchJson($base.'/'.$itemId.'/stock', ['quantity' => 2, 'expected_quantity' => 4])->assertConflict();
+    $this->getJson($base.'?stock=out')->assertOk()->assertJsonPath('items.data.0.id', $itemId);
+    $this->deleteJson('/api/v1/admin/models/'.$model->id)->assertUnprocessable();
+    $this->deleteJson($base.'/'.$itemId)->assertOk();
+    $this->getJson($base.'/'.$itemId)->assertNotFound();
+    $this->assertSoftDeleted('item_details', ['id' => $itemId]);
+});
 
-    $exclusiveProductId = $this->postJson('/api/v1/admin/inventory/appliance-types', [
-        'name' => 'Exclusive product',
-        'brand_id' => $brandId,
-    ])->assertCreated()->json('appliance_type.id');
+it('records stock receipts and makes retries idempotent', function (): void {
+    $item = ItemDetail::factory()->create(['quantity' => 5]);
+    $url = '/api/v1/admin/inventory/'.$item->id.'/movements';
+    $receipt = ['type' => 'stock_in', 'quantity' => 15, 'request_id' => (string) Str::uuid()];
 
-    $this->deleteJson("/api/v1/admin/brands/{$brandId}")->assertOk();
-    $this->assertDatabaseMissing('brands', ['id' => $brandId]);
-    $this->assertDatabaseMissing('brand_appliances', ['brand_id' => $brandId]);
-    $this->assertDatabaseMissing('appliance_models', ['id' => $modelId]);
-    $this->assertDatabaseMissing('spare_parts', ['brand_id' => $brandId]);
-    $this->assertDatabaseMissing('spare_part_model_compatibilities', ['appliance_model_id' => $modelId]);
-    $this->assertDatabaseMissing('appliance_types', ['id' => $exclusiveProductId]);
-    $this->assertDatabaseHas('brand_appliances', ['brand_id' => $otherBrandId, 'appliance_type_id' => $typeId]);
-    $this->assertDatabaseHas('appliance_types', ['id' => $typeId]);
-    $this->assertDatabaseHas('appliance_models', ['id' => $otherModelId]);
+    $this->postJson($url, $receipt)->assertOk()->assertJsonPath('item.quantity', 20);
+    $this->postJson($url, $receipt)->assertOk()->assertJsonPath('item.quantity', 20);
+    $this->postJson($url, [...$receipt, 'quantity' => 16])->assertConflict();
+
+    $this->assertDatabaseHas('inventory_movements', [...$receipt, 'item_id' => $item->id]);
+    $this->assertDatabaseCount('inventory_movements', 1);
+    $this->assertDatabaseHas('item_details', ['id' => $item->id, 'quantity' => 20]);
+});
+
+it('issues the last piece only once and records the job reference', function (): void {
+    $item = ItemDetail::factory()->create(['quantity' => 1, 'status' => true]);
+    $url = '/api/v1/admin/inventory/'.$item->id.'/movements';
+    $issue = ['type' => 'issue', 'quantity' => 1, 'request_id' => (string) Str::uuid()];
+
+    $this->postJson($url, $issue)->assertUnprocessable()->assertJsonValidationErrors('job_reference');
+    $first = [...$issue, 'job_reference' => 'JOB-101'];
+    $this->postJson($url, $first)->assertOk()->assertJsonPath('item.quantity', 0);
+    $this->postJson($url, $first)->assertOk()->assertJsonPath('item.quantity', 0);
+
+    $this->actingAs(User::factory()->create(['role' => 'admin', 'is_active' => true]));
+    $this->postJson($url, [...$issue, 'request_id' => (string) Str::uuid(), 'job_reference' => 'JOB-102'])
+        ->assertConflict()->assertJsonPath('message', 'Insufficient stock. Available quantity: 0.');
+
+    $this->assertDatabaseHas('inventory_movements', [...$first, 'item_id' => $item->id]);
+    $this->assertDatabaseCount('inventory_movements', 1);
+    $this->assertDatabaseHas('item_details', ['id' => $item->id, 'quantity' => 0]);
+});
+
+it('exposes only active order items and soft deletes the company hierarchy', function (): void {
+    $model = ProductModel::factory()->create();
+    $active = ItemDetail::factory()->create(['model_id' => $model->id, 'sell_price' => '12.50', 'status' => 1]);
+    $inactive = ItemDetail::factory()->create(['model_id' => $model->id, 'status' => 0]);
+    $unrelated = ItemDetail::factory()->create();
+
+    $this->getJson('/api/v1/admin/brands/'.$model->brand_id.'/models?for_order=1&product_id='.$model->product_id)
+        ->assertOk()->assertJsonCount(1, 'models.0.items')
+        ->assertJsonPath('models.0.items.0.id', $active->id)
+        ->assertJsonPath('models.0.items.0.sell_price', '12.50')
+        ->assertJsonMissingPath('models.0.items.0.buy_price');
+
+    $this->deleteJson('/api/v1/admin/brands/'.$model->brand_id)->assertOk();
+    $this->assertSoftDeleted('brands', ['id' => $model->brand_id]);
+    $this->assertSoftDeleted('products', ['id' => $model->product_id]);
+    $this->assertSoftDeleted('models', ['id' => $model->id]);
+    $this->assertSoftDeleted('item_details', ['id' => $active->id]);
+    $this->assertSoftDeleted('item_details', ['id' => $inactive->id]);
+    $this->assertDatabaseHas('item_details', ['id' => $unrelated->id, 'deleted_at' => null]);
 });

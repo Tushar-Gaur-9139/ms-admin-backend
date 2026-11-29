@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\AdminBrandController;
 use App\Http\Controllers\Api\AdminCustomerController;
 use App\Http\Controllers\Api\AdminInventoryController;
+use App\Http\Controllers\Api\AdminOrderController;
 use App\Http\Controllers\Api\AdminReportController;
 use App\Http\Controllers\Api\AdminUserController;
 use App\Http\Controllers\Api\AuthController;
@@ -59,6 +60,12 @@ Route::prefix('v1')->group(function (): void {
 
         Route::get('/reports/summary', [AdminReportController::class, 'summary']);
 
+        Route::get('/orders/{customer}', [AdminOrderController::class, 'index']);
+        Route::get('/orders/{customer}/cart', [AdminOrderController::class, 'cart']);
+        Route::patch('/orders/{customer}/cart', [AdminOrderController::class, 'adjustCart']);
+        Route::delete('/orders/{customer}/cart/{itemId}', [AdminOrderController::class, 'removeCartItem'])->whereNumber('itemId');
+        Route::post('/orders/{customer}/checkout', [AdminOrderController::class, 'checkout']);
+
         // ── Brands & Models ──────────────────────────────────────────────────
         Route::get('/brands', [AdminBrandController::class, 'index']);
         Route::post('/brands', [AdminBrandController::class, 'store']);
@@ -66,19 +73,21 @@ Route::prefix('v1')->group(function (): void {
         Route::delete('/brands/{brand}', [AdminBrandController::class, 'destroy']);
         Route::get('/brands/{brand}/models', [AdminBrandController::class, 'models']);
         Route::post('/brands/{brand}/models', [AdminBrandController::class, 'storeModel']);
+        Route::get('/models', [AdminBrandController::class, 'modelRegistry']);
         Route::put('/models/{model}', [AdminBrandController::class, 'updateModel']);
         Route::delete('/models/{model}', [AdminBrandController::class, 'destroyModel']);
 
         // ── Spare Parts Inventory ────────────────────────────────────────────
         Route::get('/inventory', [AdminInventoryController::class, 'index']);
-        Route::post('/inventory/appliance-types', [AdminInventoryController::class, 'storeApplianceType']);
-        Route::put('/inventory/appliance-types/{applianceType}', [AdminInventoryController::class, 'updateApplianceType']);
-        Route::delete('/inventory/appliance-types/{applianceType}', [AdminInventoryController::class, 'destroyApplianceType']);
-        Route::post('/inventory/part-categories', [AdminInventoryController::class, 'storePartCategory']);
+        Route::get('/inventory/products', [AdminInventoryController::class, 'products']);
+        Route::post('/inventory/products', [AdminInventoryController::class, 'storeProduct']);
+        Route::put('/inventory/products/{product}', [AdminInventoryController::class, 'updateProduct']);
+        Route::delete('/inventory/products/{product}', [AdminInventoryController::class, 'destroyProduct']);
         Route::post('/inventory', [AdminInventoryController::class, 'store']);
-        Route::get('/inventory/{part}', [AdminInventoryController::class, 'show']);
-        Route::put('/inventory/{part}', [AdminInventoryController::class, 'update']);
-        Route::patch('/inventory/{part}/stock', [AdminInventoryController::class, 'updateStock']);
-        Route::delete('/inventory/{part}', [AdminInventoryController::class, 'destroy']);
+        Route::get('/inventory/{item}', [AdminInventoryController::class, 'show']);
+        Route::put('/inventory/{item}', [AdminInventoryController::class, 'update']);
+        Route::patch('/inventory/{item}/stock', [AdminInventoryController::class, 'updateStock']);
+        Route::post('/inventory/{item}/movements', [AdminInventoryController::class, 'recordMovement']);
+        Route::delete('/inventory/{item}', [AdminInventoryController::class, 'destroy']);
     });
 });

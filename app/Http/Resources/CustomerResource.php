@@ -66,6 +66,7 @@ class CustomerResource extends JsonResource
             'preferred_currency' => $this->preferred_currency ?? 'INR',
             'preferred_language' => $this->preferred_language ?? 'English',
             'orders_count' => (int) $this->orders_count,
+            'placed_orders_count' => $this->whenHas('placed_orders_count', fn (): int => (int) $this->placed_orders_count),
             'total_spent' => (float) $this->total_spent,
             'notes' => $this->notes,
             'is_active' => (bool) $this->is_active,

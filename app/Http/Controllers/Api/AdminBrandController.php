@@ -3,27 +3,21 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\ApplianceModel;
-use App\Models\ApplianceType;
+use App\Http\Requests\SaveBrandRequest;
 use App\Models\Brand;
-use App\Models\SparePart;
+use App\Models\Product;
+use App\Models\ProductModel;
 use App\Models\User;
-use Closure;
+use App\Services\BrandService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Symfony\Component\HttpFoundation\StreamedResponse;
-use Throwable;
 
 class AdminBrandController extends Controller
 {
-    use SavesCatalogImages;
-
-    // ─── Authorization ─────────────────────────────────────────────────────────
-
     private function authorizeRead(Request $request, bool $allowOrders = false): User
     {
         $user = $request->user();
@@ -62,120 +56,48 @@ class AdminBrandController extends Controller
         return $user;
     }
 
-    // ─── Brands ────────────────────────────────────────────────────────────────
-
     public function index(Request $request): JsonResponse
     {
         $this->authorizeRead($request, allowOrders: true);
 
-        $brands = Brand::with(['applianceTypes:id,name,slug,icon,image_url,is_active'])
-            ->withCount(['applianceModels', 'spareParts'])
-            ->orderBy('sort_order')
+        $brands = Brand::with('products')
+            ->withCount(['products', 'models', 'items'])
             ->orderBy('name')
             ->get()
-            ->map(fn (Brand $b) => $this->formatBrand($b));
-
-        $applianceTypes = ApplianceType::active()
-            ->orderBy('sort_order')
-            ->get(['id', 'name', 'slug', 'icon']);
+            ->map(fn (Brand $brand): array => $this->formatBrand($brand));
+        $products = $brands->pluck('products')->flatten(1)->values();
 
         return response()->json([
             'brands' => $brands,
-            'appliance_types' => $applianceTypes,
+            'products' => $products,
             'total' => $brands->count(),
         ]);
     }
 
-    public function store(Request $request): JsonResponse
+    public function store(SaveBrandRequest $request, BrandService $brands): JsonResponse
     {
-        $this->authorizeWrite($request);
-
-        $data = $request->validate([
-            'name' => ['required', 'string', 'max:100', 'unique:brands,name'],
-            'short_code' => ['required', 'string', 'max:10', 'unique:brands,short_code'],
-            'logo_url' => ['nullable', 'string', 'max:500'],
-            'logo' => ['nullable', 'image', 'mimes:png,jpg,jpeg,webp', 'max:2048'],
-            'description' => ['nullable', 'string'],
-            'is_active' => ['boolean'],
-            'sort_order' => ['integer', 'min:0'],
-            'appliance_type_ids' => ['nullable', 'array'],
-            'appliance_type_ids.*' => ['integer', 'exists:appliance_types,id'],
-        ]);
-
-        $brand = $this->saveWithLogo($data, function (array $data): Brand {
-            $brand = Brand::create([
-                'name' => $data['name'],
-                'slug' => Str::slug($data['name']),
-                'short_code' => strtoupper($data['short_code']),
-                'logo_url' => $data['logo_url'] ?? null,
-                'description' => $data['description'] ?? null,
-                'is_active' => $data['is_active'] ?? true,
-                'sort_order' => $data['sort_order'] ?? 0,
-            ]);
-
-            if (! empty($data['appliance_type_ids'])) {
-                $brand->applianceTypes()->sync($data['appliance_type_ids']);
-            }
-
-            return $brand;
-        });
-
-        $brand->load('applianceTypes:id,name,slug,icon');
-        $brand->loadCount(['applianceModels', 'spareParts']);
+        $brand = $brands->create($request->validated());
 
         return response()->json([
             'message' => 'Brand created successfully.',
-            'brand' => $this->formatBrand($brand),
+            'brand' => $this->formatBrand($brand->load('products')->loadCount(['products', 'models', 'items'])),
         ], 201);
     }
 
-    public function update(Request $request, Brand $brand): JsonResponse
+    public function update(SaveBrandRequest $request, Brand $brand, BrandService $brands): JsonResponse
     {
-        $this->authorizeWrite($request);
-
-        $data = $request->validate([
-            'name' => ['sometimes', 'string', 'max:100', Rule::unique('brands', 'name')->ignore($brand->id)],
-            'short_code' => ['sometimes', 'string', 'max:10', Rule::unique('brands', 'short_code')->ignore($brand->id)],
-            'logo_url' => ['nullable', 'string', 'max:500'],
-            'logo' => ['nullable', 'image', 'mimes:png,jpg,jpeg,webp', 'max:2048'],
-            'description' => ['nullable', 'string'],
-            'is_active' => ['boolean'],
-            'sort_order' => ['integer', 'min:0'],
-            'appliance_type_ids' => ['nullable', 'array'],
-            'appliance_type_ids.*' => ['integer', 'exists:appliance_types,id'],
-        ]);
-
-        $this->saveWithLogo($data, function (array $data) use ($brand): Brand {
-            $updatePayload = collect($data)->except('appliance_type_ids')->toArray();
-            if (isset($updatePayload['name'])) {
-                $updatePayload['slug'] = Str::slug($updatePayload['name']);
-            }
-            if (isset($updatePayload['short_code'])) {
-                $updatePayload['short_code'] = strtoupper($updatePayload['short_code']);
-            }
-
-            $brand->update($updatePayload);
-
-            if (array_key_exists('appliance_type_ids', $data)) {
-                $brand->applianceTypes()->sync($data['appliance_type_ids'] ?? []);
-            }
-
-            return $brand;
-        });
-
-        $brand->load('applianceTypes:id,name,slug,icon');
-        $brand->loadCount(['applianceModels', 'spareParts']);
+        $brand = $brands->update($brand, $request->validated());
 
         return response()->json([
             'message' => 'Brand updated successfully.',
-            'brand' => $this->formatBrand($brand),
+            'brand' => $this->formatBrand($brand->load('products')->loadCount(['products', 'models', 'items'])),
         ]);
     }
 
     public function showLogo(string $filename): StreamedResponse
     {
         $disk = Storage::disk('public');
-        $path = 'brand-logos/'.$filename;
+        $path = 'brand-logos/' . $filename;
         abort_unless($disk->exists($path), 404);
 
         return $disk->response($path, $filename, [
@@ -184,256 +106,165 @@ class AdminBrandController extends Controller
         ]);
     }
 
-    /** @param Closure(array): Brand $save */
-    private function saveWithLogo(array $data, Closure $save): Brand
-    {
-        $logo = $data['logo'] ?? null;
-        unset($data['logo']);
-        $path = null;
-
-        if ($logo) {
-            $path = $logo->store('brand-logos', 'public');
-            abort_if($path === false, 500, 'The company logo could not be saved.');
-            $data['logo_url'] = route('brand-logos.show', ['filename' => basename($path)], absolute: false);
-        }
-
-        try {
-            return DB::transaction(fn (): Brand => $save($data));
-        } catch (Throwable $failure) {
-            if ($path !== null) {
-                Storage::disk('public')->delete($path);
-            }
-
-            throw $failure;
-        }
-    }
-
     public function destroy(Request $request, Brand $brand): JsonResponse
     {
         $this->authorizeWrite($request);
 
         DB::transaction(function () use ($brand): void {
-            $company = Brand::query()->lockForUpdate()->findOrFail($brand->id);
-            $models = $company->applianceModels()->get(['id', 'appliance_type_id', 'image_url']);
-            $parts = $company->spareParts()->get(['id', 'appliance_type_id', 'image_url']);
-            $productIds = $company->applianceTypes()->pluck('appliance_types.id')
-                ->concat($models->pluck('appliance_type_id'))
-                ->concat($parts->pluck('appliance_type_id'))
-                ->unique();
-            $products = ApplianceType::query()->whereKey($productIds->all())->orderBy('id')->lockForUpdate()->get();
-
-            $company->spareParts()->delete();
-            $company->delete();
-
-            $images = $models->pluck('image_url')->concat($parts->pluck('image_url'))->push($company->logo_url);
-            foreach ($products as $product) {
-                if ($product->brands()->lockForUpdate()->first() || $product->applianceModels()->lockForUpdate()->first()
-                    || $product->spareParts()->lockForUpdate()->first() || $product->partCategories()->has('spareParts')->lockForUpdate()->first()) {
-                    continue;
-                }
-
-                $images->push($product->image_url);
-                $product->partCategories()->delete();
-                $product->delete();
-            }
-
-            DB::afterCommit(function () use ($images): void {
-                foreach ($images->filter()->unique() as $image) {
-                    $this->removeUnusedCompanyImage($image);
-                }
-            });
+            $brand = Brand::query()->lockForUpdate()->findOrFail($brand->id);
+            $brand->items()->delete();
+            $brand->models()->delete();
+            $brand->products()->delete();
+            $brand->delete();
         }, 3);
 
         return response()->json(['message' => 'Company and its inventory deleted successfully.']);
     }
-
-    private function removeUnusedCompanyImage(string $url): void
-    {
-        if (! preg_match('~^/api/v1/(brand-logos|catalog-images)/[A-Za-z0-9]{40}\.(png|jpe?g|webp)$~D', $url)) {
-            return;
-        }
-
-        try {
-            if (Brand::where('logo_url', $url)->exists() || ApplianceType::where('image_url', $url)->exists()
-                || ApplianceModel::where('image_url', $url)->exists() || SparePart::where('image_url', $url)->exists()) {
-                return;
-            }
-
-            Storage::disk('public')->delete(Str::after($url, '/api/v1/'));
-        } catch (Throwable $failure) {
-            report($failure);
-        }
-    }
-
-    // ─── Appliance Models ──────────────────────────────────────────────────────
 
     public function models(Request $request, Brand $brand): JsonResponse
     {
         $forOrder = $request->boolean('for_order');
         $this->authorizeRead($request, allowOrders: $forOrder);
 
-        $query = ApplianceModel::where('brand_id', $brand->id)
-            ->with('applianceType:id,name,slug,icon');
-
+        $data = $request->validate(['product_id' => [$forOrder ? 'required' : 'sometimes', 'integer']]);
+        $query = $brand->models()->with('product')->whereHas('product');
         if ($forOrder) {
-            $request->validate(['appliance_type_id' => ['required', 'integer']]);
-            $productId = $request->integer('appliance_type_id');
-            abort_unless($brand->is_active && $brand->applianceTypes()->whereKey($productId)->where('appliance_types.is_active', true)->exists(), 404);
-            $query->where('appliance_type_id', $productId)->active();
-        } elseif ($request->filled('appliance_type_id')) {
-            $query->where('appliance_type_id', (int) $request->query('appliance_type_id'));
+            $query->with(['items' => fn ($items) => $items
+                ->where('status', 1)
+                ->orderBy('name')
+                ->select(['id', 'model_id', 'name', 'sku', 'img', 'sell_price', 'quantity'])]);
         }
 
-        $models = $query->orderBy('appliance_type_id')->orderBy('model_number')->get()
-            ->map(fn (ApplianceModel $m) => $this->formatModel($m, includePurchasePrice: ! $forOrder));
+        if (isset($data['product_id'])) {
+            abort_unless($brand->products()->whereKey($data['product_id'])->exists(), 404);
+            $query->where('product_id', $data['product_id']);
+        }
+
+        $models = $query->orderBy('product_id')->orderBy('model_number')->get()
+            ->map(fn (ProductModel $model): array => $this->formatModel($model));
 
         return response()->json([
-            'brand' => ['id' => $brand->id, 'name' => $brand->name, 'short_code' => $brand->short_code],
+            'brand' => ['id' => $brand->id, 'name' => $brand->name],
             'models' => $models,
             'total' => $models->count(),
         ]);
+    }
+
+    public function modelRegistry(Request $request): JsonResponse
+    {
+        $this->authorizeRead($request);
+
+        $models = ProductModel::query()->with(['brand:id,name', 'product'])
+            ->whereHas('brand')->whereHas('product')
+            ->orderBy('model_number')->orderBy('id')->get();
+
+        return response()->json(['models' => $models]);
     }
 
     public function storeModel(Request $request, Brand $brand): JsonResponse
     {
         $this->authorizeWrite($request);
 
-        $data = $request->validate([
-            'appliance_type_id' => ['required', 'integer', Rule::exists('brand_appliances')->where('brand_id', $brand->id)],
-            'model_number' => ['required', 'string', 'max:100'],
-            'model_name' => ['nullable', 'string', 'max:200'],
-            'series_year' => ['nullable', 'string', 'max:20'],
-            'serial_prefix' => ['nullable', 'string', 'max:30'],
-            'serial_range_start' => ['nullable', 'string', 'max:50'],
-            'serial_range_end' => ['nullable', 'string', 'max:50'],
-            'serial_number' => ['nullable', 'string', 'max:100'],
-            'purchase_price' => ['nullable', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
-            'sale_price' => ['nullable', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
-            'image' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
-            'is_active' => ['boolean'],
-        ]);
+        $model = DB::transaction(function () use ($request, $brand): ProductModel {
+            $brand = Brand::query()->lockForUpdate()->findOrFail($brand->id);
+            $data = $this->validateModel($request, $brand->id);
+            $brand->products()->lockForUpdate()->findOrFail($data['product_id']);
 
-        // Check uniqueness within the brand
-        $exists = ApplianceModel::where('brand_id', $brand->id)
-            ->where('model_number', $data['model_number'])
-            ->exists();
-
-        if ($exists) {
-            return response()->json([
-                'message' => 'Model number already exists for this brand.',
-                'errors' => ['model_number' => ['This model number is already registered under '.$brand->name]],
-            ], 422);
-        }
-
-        $model = $this->saveCatalogImage($data, fn (array $fields): ApplianceModel => ApplianceModel::create([...$fields, 'brand_id' => $brand->id]));
-        $model->load('applianceType:id,name,slug,icon');
+            return $brand->models()->create($data);
+        }, 3);
 
         return response()->json([
             'message' => 'Model added successfully.',
-            'model' => $this->formatModel($model),
+            'model' => $this->formatModel($model->load('product')),
         ], 201);
     }
 
-    public function updateModel(Request $request, ApplianceModel $model): JsonResponse
+    public function updateModel(Request $request, ProductModel $model): JsonResponse
     {
         $this->authorizeWrite($request);
 
-        $data = $request->validate([
-            'appliance_type_id' => ['sometimes', 'integer', Rule::exists('brand_appliances')->where('brand_id', $model->brand_id)],
-            'model_number' => ['sometimes', 'string', 'max:100'],
-            'model_name' => ['nullable', 'string', 'max:200'],
-            'series_year' => ['nullable', 'string', 'max:20'],
-            'serial_prefix' => ['nullable', 'string', 'max:30'],
-            'serial_range_start' => ['nullable', 'string', 'max:50'],
-            'serial_range_end' => ['nullable', 'string', 'max:50'],
-            'serial_number' => ['nullable', 'string', 'max:100'],
-            'purchase_price' => ['nullable', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
-            'sale_price' => ['nullable', 'numeric', 'min:0', 'max:9999999999.99', 'decimal:0,2'],
-            'image' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
-            'is_active' => ['boolean'],
-        ]);
+        $model = DB::transaction(function () use ($request, $model): ProductModel {
+            $brand = Brand::query()->lockForUpdate()->findOrFail($model->brand_id);
+            $model = $brand->models()->lockForUpdate()->findOrFail($model->id);
+            $data = $this->validateModel($request, $brand->id, $model);
 
-        if (isset($data['model_number']) && $data['model_number'] !== $model->model_number) {
-            $exists = ApplianceModel::where('brand_id', $model->brand_id)
-                ->where('model_number', $data['model_number'])
-                ->where('id', '!=', $model->id)
-                ->exists();
-
-            if ($exists) {
-                return response()->json([
-                    'message' => 'Model number already exists for this brand.',
-                    'errors' => ['model_number' => ['This model number is already registered under this brand.']],
-                ], 422);
+            if (isset($data['product_id']) && (int) $data['product_id'] !== (int) $model->product_id) {
+                abort_if($model->items()->withTrashed()->exists(), 422, 'Cannot change the product while items are linked to this model.');
+                $brand->products()->lockForUpdate()->findOrFail($data['product_id']);
             }
-        }
 
-        $this->saveCatalogImage($data, function (array $fields) use ($model): ApplianceModel {
-            $model->update($fields);
+            $model->update($data);
 
             return $model;
-        });
-        $model->load('applianceType:id,name,slug,icon');
+        }, 3);
 
         return response()->json([
             'message' => 'Model updated successfully.',
-            'model' => $this->formatModel($model),
+            'model' => $this->formatModel($model->load('product')),
         ]);
     }
 
-    public function destroyModel(Request $request, ApplianceModel $model): JsonResponse
+    public function destroyModel(Request $request, ProductModel $model): JsonResponse
     {
         $this->authorizeWrite($request);
 
-        if ($model->spareParts()->exists()) {
-            return response()->json([
-                'message' => 'Cannot delete model: spare parts are linked to it. Remove compatibility entries first.',
-            ], 422);
-        }
-
-        $model->delete();
+        DB::transaction(function () use ($model): void {
+            $brand = Brand::query()->lockForUpdate()->findOrFail($model->brand_id);
+            $model = $brand->models()->lockForUpdate()->findOrFail($model->id);
+            abort_if($model->items()->exists(), 422, 'Cannot delete model while items are linked to it.');
+            $model->delete();
+        }, 3);
 
         return response()->json(['message' => 'Model deleted successfully.']);
     }
 
-    // ─── Format helpers ────────────────────────────────────────────────────────
-
-    private function formatBrand(Brand $b): array
+    private function validateModel(Request $request, int $brandId, ?ProductModel $model = null): array
     {
+        $presence = $model ? 'sometimes' : 'required';
+
+        $data = $request->validate([
+            'product_id' => [$presence, 'required', 'integer', Rule::exists('products', 'id')
+                ->where('brand_id', $brandId)->withoutTrashed()],
+            'model_number' => [$presence, 'required', 'string', 'max:100'],
+        ]);
+
+        $unique = Rule::unique('models', 'model_number')
+            ->where('product_id', $data['product_id'] ?? $model?->product_id);
+
+        if ($model) {
+            $unique->ignore($model);
+        }
+
+        validator(
+            ['model_number' => $data['model_number'] ?? $model?->model_number],
+            ['model_number' => [$unique]],
+        )->validate();
+
+        return $data;
+    }
+
+    private function formatBrand(Brand $brand): array
+    {
+        $products = $brand->products->sortBy('name')->values()->map(
+            fn (Product $product): array => $product->only(['id', 'brand_id', 'name', 'type', 'img']),
+        );
+
         return [
-            'id' => $b->id,
-            'name' => $b->name,
-            'slug' => $b->slug,
-            'short_code' => $b->short_code,
-            'logo_url' => $b->logo_url,
-            'description' => $b->description,
-            'is_active' => $b->is_active,
-            'sort_order' => $b->sort_order,
-            'appliance_types' => $b->applianceTypes ?? [],
-            'appliance_models_count' => $b->appliance_models_count ?? 0,
-            'spare_parts_count' => $b->spare_parts_count ?? 0,
-            'created_at' => $b->created_at?->toDateString(),
+            ...$brand->only(['id', 'name', 'logo', 'description', 'products_count', 'models_count', 'items_count']),
+            'products' => $products,
+            'created_at' => $brand->created_at?->toDateString(),
         ];
     }
 
-    private function formatModel(ApplianceModel $m, bool $includePurchasePrice = true): array
+    private function formatModel(ProductModel $model): array
     {
+        $product = $model->product?->only(['id', 'brand_id', 'name', 'type', 'img']);
+
         return [
-            'id' => $m->id,
-            'brand_id' => $m->brand_id,
-            'appliance_type_id' => $m->appliance_type_id,
-            'appliance_type' => $m->applianceType ? ['id' => $m->applianceType->id, 'name' => $m->applianceType->name, 'icon' => $m->applianceType->icon] : null,
-            'model_number' => $m->model_number,
-            'model_name' => $m->model_name,
-            'series_year' => $m->series_year,
-            'serial_prefix' => $m->serial_prefix,
-            'serial_range_start' => $m->serial_range_start,
-            'serial_range_end' => $m->serial_range_end,
-            'serial_number' => $m->serial_number,
-            'image_url' => $m->image_url,
-            'sale_price' => $m->sale_price,
-            ...($includePurchasePrice ? ['purchase_price' => $m->purchase_price] : []),
-            'is_active' => $m->is_active,
-            'created_at' => $m->created_at?->toDateString(),
+            ...$model->only(['id', 'brand_id', 'product_id', 'model_number']),
+            'product' => $product,
+            ...($model->relationLoaded('items') ? ['items' => $model->items] : []),
+            'created_at' => $model->created_at?->toDateString(),
         ];
     }
 }

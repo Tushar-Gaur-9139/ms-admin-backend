@@ -12,7 +12,7 @@ use Throwable;
 trait SavesCatalogImages
 {
     /** @param Closure(array): Model $save */
-    private function saveCatalogImage(array $data, Closure $save): Model
+    private function saveCatalogImage(array $data, Closure $save, string $imageColumn = 'image_url'): Model
     {
         $image = $data['image'] ?? null;
         unset($data['image']);
@@ -21,7 +21,7 @@ trait SavesCatalogImages
         if ($image) {
             $path = $image->store('catalog-images', 'public');
             abort_if($path === false, 500, 'The image could not be saved.');
-            $data['image_url'] = route('catalog-images.show', ['filename' => basename($path)], absolute: false);
+            $data[$imageColumn] = route('catalog-images.show', ['filename' => basename($path)], absolute: false);
         }
 
         try {
