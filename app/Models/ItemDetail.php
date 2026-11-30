@@ -25,6 +25,7 @@ class ItemDetail extends Model
         'buy_price',
         'sell_price',
         'quantity',
+        'alert_quantity',
         'status',
     ];
 
@@ -34,6 +35,7 @@ class ItemDetail extends Model
             'buy_price' => 'decimal:2',
             'sell_price' => 'decimal:2',
             'quantity' => 'integer',
+            'alert_quantity' => 'integer',
             'status' => 'boolean',
         ];
     }

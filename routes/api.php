@@ -7,11 +7,13 @@ use App\Http\Controllers\Api\AdminOrderController;
 use App\Http\Controllers\Api\AdminReportController;
 use App\Http\Controllers\Api\AdminUserController;
 use App\Http\Controllers\Api\AuthController;
+use App\Http\Controllers\Api\PaymentWebhookController;
 use App\Http\Controllers\Api\RoleManagementController;
 use App\Http\Controllers\Api\StoreCustomerController;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function (): void {
+    Route::post('/payments/webhooks/{provider}', PaymentWebhookController::class)->where('provider', '[a-z0-9-]+');
     Route::get('/brand-logos/{filename}', [AdminBrandController::class, 'showLogo'])
         ->where('filename', '[A-Za-z0-9]{40}\.(png|jpe?g|webp)')
         ->name('brand-logos.show');
@@ -61,6 +63,12 @@ Route::prefix('v1')->group(function (): void {
         Route::get('/reports/summary', [AdminReportController::class, 'summary']);
 
         Route::get('/orders/{customer}', [AdminOrderController::class, 'index']);
+        Route::patch('/orders/{customer}/{orderId}/status', [AdminOrderController::class, 'updateStatus'])->whereNumber('orderId');
+        Route::post('/orders/{customer}/{orderId}/payment', [AdminOrderController::class, 'preparePayment'])->whereNumber('orderId');
+        Route::post('/orders/{customer}/{orderId}/payment/offline', [AdminOrderController::class, 'recordOfflinePayment'])->whereNumber('orderId');
+        Route::post('/orders/{customer}/{orderId}/payment/proof', [AdminOrderController::class, 'verifyPaymentProof'])->whereNumber('orderId');
+        Route::post('/orders/{customer}/{orderId}/payment/proof-files', [AdminOrderController::class, 'uploadPaymentProof'])->whereNumber('orderId');
+        Route::get('/orders/{customer}/{orderId}/payment/proof-files/{proofId}', [AdminOrderController::class, 'downloadPaymentProof'])->whereNumber(['orderId', 'proofId']);
         Route::get('/orders/{customer}/cart', [AdminOrderController::class, 'cart']);
         Route::patch('/orders/{customer}/cart', [AdminOrderController::class, 'adjustCart']);
         Route::delete('/orders/{customer}/cart/{itemId}', [AdminOrderController::class, 'removeCartItem'])->whereNumber('itemId');

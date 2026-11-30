@@ -1,5 +1,6 @@
-﻿<?php
+<?php
 
+use App\Jobs\SendBusinessAlert;
 use App\Models\Brand;
 use App\Models\ItemDetail;
 use App\Models\Product;
@@ -7,6 +8,7 @@ use App\Models\ProductModel;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
@@ -144,17 +146,50 @@ it('issues the last piece only once and records the job reference', function ():
     $this->assertDatabaseHas('item_details', ['id' => $item->id, 'quantity' => 0]);
 });
 
+it('alerts once when stock reaches the configured threshold and re-arms after restocking', function (): void {
+    Queue::fake();
+    config(['business_alerts.admin_emails' => 'admin@example.com']);
+    $item = ItemDetail::factory()->create(['quantity' => 4, 'status' => true]);
+    $url = '/api/v1/admin/inventory/'.$item->id;
+
+    $this->putJson($url, ['alert_quantity' => 3])->assertOk()->assertJsonPath('item.alert_quantity', 3);
+    Queue::assertNothingPushed();
+
+    $this->patchJson($url.'/stock', ['quantity' => 3])->assertOk();
+    $issue = [
+        'type' => 'issue',
+        'quantity' => 1,
+        'job_reference' => 'JOB-101',
+        'request_id' => (string) Str::uuid(),
+    ];
+    $this->postJson($url.'/movements', $issue)->assertOk();
+    Queue::assertPushed(SendBusinessAlert::class, 1);
+
+    $this->postJson($url.'/movements', ['type' => 'stock_in', 'quantity' => 2, 'request_id' => (string) Str::uuid()])
+        ->assertOk()->assertJsonPath('item.quantity', 4);
+    $issue['request_id'] = (string) Str::uuid();
+    $this->postJson($url.'/movements', $issue)->assertOk()->assertJsonPath('item.quantity', 3);
+    Queue::assertPushed(SendBusinessAlert::class, 2);
+});
+
 it('exposes only active order items and soft deletes the company hierarchy', function (): void {
     $model = ProductModel::factory()->create();
+    $secondProduct = Product::factory()->create(['brand_id' => $model->brand_id]);
+    $secondModel = ProductModel::factory()->create(['product_id' => $secondProduct->id]);
     $active = ItemDetail::factory()->create(['model_id' => $model->id, 'sell_price' => '12.50', 'status' => 1]);
     $inactive = ItemDetail::factory()->create(['model_id' => $model->id, 'status' => 0]);
     $unrelated = ItemDetail::factory()->create();
 
     $this->getJson('/api/v1/admin/brands/'.$model->brand_id.'/models?for_order=1&product_id='.$model->product_id)
-        ->assertOk()->assertJsonCount(1, 'models.0.items')
+        ->assertOk()->assertJsonCount(1, 'models')->assertJsonCount(1, 'models.0.items')
         ->assertJsonPath('models.0.items.0.id', $active->id)
         ->assertJsonPath('models.0.items.0.sell_price', '12.50')
         ->assertJsonMissingPath('models.0.items.0.buy_price');
+
+    $this->getJson('/api/v1/admin/brands/'.$model->brand_id.'/models?for_order=1')
+        ->assertOk()->assertJsonCount(2, 'models')
+        ->assertJsonPath('models.0.items.0.id', $active->id)
+        ->assertJsonPath('models.1.id', $secondModel->id);
 
     $this->deleteJson('/api/v1/admin/brands/'.$model->brand_id)->assertOk();
     $this->assertSoftDeleted('brands', ['id' => $model->brand_id]);

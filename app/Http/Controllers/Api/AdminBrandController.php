@@ -97,7 +97,7 @@ class AdminBrandController extends Controller
     public function showLogo(string $filename): StreamedResponse
     {
         $disk = Storage::disk('public');
-        $path = 'brand-logos/' . $filename;
+        $path = 'brand-logos/'.$filename;
         abort_unless($disk->exists($path), 404);
 
         return $disk->response($path, $filename, [
@@ -126,7 +126,7 @@ class AdminBrandController extends Controller
         $forOrder = $request->boolean('for_order');
         $this->authorizeRead($request, allowOrders: $forOrder);
 
-        $data = $request->validate(['product_id' => [$forOrder ? 'required' : 'sometimes', 'integer']]);
+        $data = $request->validate(['product_id' => ['sometimes', 'integer']]);
         $query = $brand->models()->with('product')->whereHas('product');
         if ($forOrder) {
             $query->with(['items' => fn ($items) => $items

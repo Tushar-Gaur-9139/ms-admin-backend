@@ -21,6 +21,8 @@ class AdminInventoryController extends Controller
 
     private const ITEM_RELATIONS = ['brand:id,name', 'product:id,name,type', 'model:id,model_number'];
 
+    public function __construct(private InventoryStockService $stock) {}
+
     private function authorizeRead(Request $request): User
     {
         $user = $request->user();
@@ -176,7 +178,10 @@ class AdminInventoryController extends Controller
         $item = $this->saveCatalogImage($data, function (array $fields): ItemDetail {
             $classification = $this->itemClassification($fields['model_id']);
 
-            return ItemDetail::create([...$fields, ...$classification]);
+            $item = ItemDetail::create([...$fields, ...$classification])->refresh();
+            $this->stock->notifyIfNewlyLow($item);
+
+            return $item;
         }, imageColumn: 'img');
 
         return response()->json(['item' => $item->refresh()->load(self::ITEM_RELATIONS)], 201);
@@ -197,7 +202,9 @@ class AdminInventoryController extends Controller
         $updated = $this->saveCatalogImage($data, function (array $fields) use ($item): ItemDetail {
             $classification = isset($fields['model_id']) ? $this->itemClassification($fields['model_id']) : [];
             $locked = ItemDetail::query()->lockForUpdate()->findOrFail($item->id);
+            $wasLow = $this->stock->isLow($locked);
             $locked->update([...$fields, ...$classification]);
+            $this->stock->notifyIfNewlyLow($locked, $wasLow);
 
             return $locked;
         }, imageColumn: 'img');
@@ -220,7 +227,9 @@ class AdminInventoryController extends Controller
                 409,
                 'Stock changed since you opened this item. Reload the list and try again.'
             );
+            $wasLow = $this->stock->isLow($locked);
             $locked->update(['quantity' => $data['quantity']]);
+            $this->stock->notifyIfNewlyLow($locked, $wasLow);
 
             return $locked;
         });
@@ -228,7 +237,7 @@ class AdminInventoryController extends Controller
         return response()->json(['item' => $updated->load(self::ITEM_RELATIONS)]);
     }
 
-    public function recordMovement(Request $request, ItemDetail $item, InventoryStockService $stock): JsonResponse
+    public function recordMovement(Request $request, ItemDetail $item): JsonResponse
     {
         $user = $this->authorizeWrite($request);
         $data = $request->validate([
@@ -241,7 +250,7 @@ class AdminInventoryController extends Controller
         $jobReference = $data['job_reference'] ?? null;
         $requestId = strtolower($data['request_id']);
 
-        $updated = DB::transaction(function () use ($item, $user, $data, $quantity, $jobReference, $requestId, $stock): ItemDetail {
+        $updated = DB::transaction(function () use ($item, $user, $data, $quantity, $jobReference, $requestId): ItemDetail {
             $locked = ItemDetail::query()->lockForUpdate()->findOrFail($item->id);
             $movements = DB::table('inventory_movements');
             $previous = (clone $movements)->where('item_id', $locked->id)->where('request_id', $requestId)->first();
@@ -261,9 +270,9 @@ class AdminInventoryController extends Controller
 
             if ($data['type'] === 'issue') {
                 abort_unless($locked->status, 409, 'Only active spare parts can be issued.');
-                abort_unless($stock->deduct($locked->id, $quantity), 409, 'Insufficient stock. Available quantity: '.$locked->quantity.'.');
+                abort_unless($this->stock->deduct($locked->id, $quantity), 409, 'Insufficient stock. Available quantity: '.$locked->quantity.'.');
             } else {
-                abort_unless($stock->receive($locked->id, $quantity), 409, 'This receipt would exceed the stock limit.');
+                abort_unless($this->stock->receive($locked->id, $quantity), 409, 'This receipt would exceed the stock limit.');
             }
 
             $movements->insert([
@@ -306,6 +315,7 @@ class AdminInventoryController extends Controller
             'buy_price' => ['sometimes', 'required', 'numeric', 'min:0', 'max:99999999.99', 'decimal:0,2'],
             'sell_price' => ['sometimes', 'required', 'numeric', 'min:0', 'max:99999999.99', 'decimal:0,2'],
             'quantity' => ['sometimes', 'required', 'integer', 'min:0', 'max:'.InventoryStockService::QUANTITY_LIMIT],
+            'alert_quantity' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:'.InventoryStockService::QUANTITY_LIMIT],
             'status' => ['sometimes', 'required', 'boolean'],
         ]);
     }
