@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\BusinessAlertService;
 use App\Services\InventoryStockService;
 use App\Services\OrderPaymentService;
+use App\Services\OrderPlacementService;
 use App\Services\OrderTrackingService;
 use App\Services\PaymentProofFiles;
 use Illuminate\Database\Query\Builder;
@@ -80,7 +81,7 @@ class AdminOrderController extends Controller
         return response()->json(['lines' => $lines]);
     }
 
-    public function checkout(Request $request, Customer $customer): JsonResponse
+    public function checkout(Request $request, Customer $customer, OrderPlacementService $placement): JsonResponse
     {
         $user = $this->authorizeOrders($request);
         $data = $request->validate([
@@ -92,7 +93,7 @@ class AdminOrderController extends Controller
             'lines.*.unit_price' => ['required', 'numeric', 'min:0', 'max:99999999.99', 'decimal:0,2'],
         ]);
 
-        $order = DB::transaction(function () use ($user, $customer, $data): object {
+        $order = DB::transaction(function () use ($user, $customer, $data, $placement): object {
             $customer = $this->lockCartOwner($user, $customer);
             $orders = $this->ordersQuery($user, $customer);
             $existing = (clone $orders)->where('request_id', $data['request_id'])->first();
@@ -114,58 +115,17 @@ class AdminOrderController extends Controller
                 throw ValidationException::withMessages(['cart' => 'Add an item before placing an order.']);
             }
 
-            $items = ItemDetail::query()->whereKey($quantities->keys()->all())
-                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
-            $reviewed = collect($data['lines'])->keyBy('item_id');
-
-            foreach ($quantities as $id => $quantity) {
-                $this->checkStock($items->get($id), (int) $quantity);
-            }
-
-            $matchesReview = $reviewed->count() === $quantities->count()
-                && $quantities->every(function ($quantity, $id) use ($reviewed, $items): bool {
-                    $line = $reviewed->get($id);
-
-                    return $line && (int) $line['quantity'] === (int) $quantity
-                        && round((float) $line['unit_price'], 2) === round((float) $items->get($id)->sell_price, 2);
-                });
-
-            if (! $matchesReview) {
-                throw ValidationException::withMessages(['cart' => 'The items or prices changed. Review the latest selection before placing the order.']);
-            }
-
-            $orderId = DB::table('admin_orders')->insertGetId([
+            $placed = $placement->place($customer, $quantities, $data['lines'], [
                 'user_id' => $user->id,
-                'customer_id' => $customer->id,
-                'customer_name' => $customer->business_name ?: $customer->name,
                 'request_id' => $data['request_id'],
                 'order_mode' => isset($data['item_id']) ? 'buy_now' : 'cart',
-                'created_at' => now('UTC'),
             ]);
-
-            foreach ($quantities as $id => $quantity) {
-                $item = $items->get($id);
-                if (! $this->stock->deduct($item->id, (int) $quantity)) {
-                    throw $this->stockUnavailable($item);
-                }
-
-                DB::table('admin_order_items')->insert([
-                    'order_id' => $orderId,
-                    'item_id' => $id,
-                    'name' => $item->name,
-                    'sku' => $item->sku,
-                    'unit_price' => $item->sell_price,
-                    'quantity' => $quantity,
-                ]);
-            }
 
             if (! isset($data['item_id'])) {
                 $cart->delete();
             }
 
-            $this->alerts->orderPlaced($customer, $orderId);
-
-            return $orders->where('id', $orderId)->first();
+            return $placed;
         }, 3);
 
         return response()->json([
@@ -186,6 +146,7 @@ class AdminOrderController extends Controller
         $paymentSummaries = $payments->summaries($orderIds, includeHistory: true);
 
         $orders->through(function (object $order) use ($items, $histories, $tracking, $paymentSummaries): object {
+            $order->delivery_address = isset($order->delivery_address) ? json_decode($order->delivery_address, true) : null;
             $order->items = $items->get($order->id, collect());
             $order->timeline = $tracking->timeline($order, $histories->get($order->id, collect()));
             $order->next_status = $tracking->nextStatus($order->status);
@@ -196,6 +157,14 @@ class AdminOrderController extends Controller
         });
 
         return response()->json(['orders' => $orders, 'payments_enabled' => $payments->enabled()]);
+    }
+
+    public function refreshPayment(Request $request, Customer $customer, int $orderId, OrderPaymentService $payments): JsonResponse
+    {
+        $this->authorizeOrders($request);
+        $payments->refreshStatus($customer->id, $orderId);
+
+        return response()->json(['payment' => $payments->summaries([$orderId], includeHistory: true)->get($orderId)]);
     }
 
     public function preparePayment(Request $request, Customer $customer, int $orderId, OrderPaymentService $payments): JsonResponse

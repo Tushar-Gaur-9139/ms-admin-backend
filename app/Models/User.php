@@ -66,6 +66,16 @@ class User extends Authenticatable
         return $this->belongsTo(self::class, 'created_by_user_id');
     }
 
+    public function customer(): BelongsTo
+    {
+        return $this->belongsTo(Customer::class);
+    }
+
+    public function canShop(): bool
+    {
+        return $this->is_active && $this->customer?->is_active;
+    }
+
     public function latestActivity(): HasOne
     {
         return $this->hasOne(UserActivityLog::class, 'subject_user_id')->latestOfMany();

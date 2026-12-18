@@ -175,14 +175,21 @@ class AdminCustomerController extends Controller
         DB::beginTransaction();
         try {
             foreach ($rows as $index => $row) {
-                $phone = preg_replace('/\D/', '', (string) ($row['phone'] ?? ''));
-                if (strlen($phone) !== 10) {
+                $phone = Customer::localPhone((string) ($row['phone'] ?? ''));
+                $email = strtolower(trim((string) ($row['email'] ?? '')));
+                if (! preg_match('/^[6-9][0-9]{9}$/', $phone)) {
                     $skippedCount++;
                     $errors[] = "Row #".($index + 1).": Invalid 10-digit mobile number ({$row['phone']}).";
                     continue;
                 }
 
-                if (Customer::where('phone', $phone)->exists()) {
+                if ($email !== '' && Customer::where('active_email', $email)->exists()) {
+                    $skippedCount++;
+                    $errors[] = "Row #".($index + 1).": Email is already registered.";
+                    continue;
+                }
+
+                if (Customer::where('active_phone', $phone)->exists()) {
                     $skippedCount++;
                     $errors[] = "Row #".($index + 1).": Mobile {$phone} is already registered.";
                     continue;
@@ -215,7 +222,7 @@ class AdminCustomerController extends Controller
                     'business_name' => $isB2b ? ($row['business_name'] ?? $row['company_name'] ?? $name) : null,
                     'phone' => $phone,
                     'alternate_phone' => ! empty($row['alternate_phone']) ? preg_replace('/\D/', '', (string) $row['alternate_phone']) : null,
-                    'email' => ! empty($row['email']) ? trim($row['email']) : null,
+                    'email' => $email !== '' ? $email : null,
                     'gst_number' => ! empty($row['gst_number']) ? strtoupper(trim($row['gst_number'])) : (! empty($row['gstin']) ? strtoupper(trim($row['gstin'])) : null),
                     'pan_number' => ! empty($row['pan_number']) ? strtoupper(trim($row['pan_number'])) : (! empty($row['pan']) ? strtoupper(trim($row['pan'])) : null),
                     'address_line1' => $row['address'] ?? $row['address_line1'] ?? $row['street_address'] ?? null,
@@ -321,6 +328,10 @@ class AdminCustomerController extends Controller
 
     private function validateCustomer(Request $request, ?Customer $customer = null): array
     {
+        $request->merge(['phone' => Customer::localPhone($request->input('phone'))]);
+        if (is_string($request->input('email'))) {
+            $request->merge(['email' => strtolower(trim($request->input('email')))]);
+        }
         $isB2b = $request->input('customer_type') === Customer::TYPE_B2B;
 
         $rules = [
@@ -333,10 +344,10 @@ class AdminCustomerController extends Controller
                 'required',
                 'string',
                 'max:20',
-                Rule::unique('customers', 'phone')->ignore($customer?->id)->whereNull('deleted_at'),
+                Rule::unique('customers', 'active_phone')->ignore($customer?->id),
             ],
             'alternate_phone' => ['nullable', 'string', 'max:20'],
-            'email' => ['nullable', 'email', 'max:255'],
+            'email' => ['nullable', 'email', 'max:255', Rule::unique('customers', 'active_email')->ignore($customer?->id)],
             'date_of_birth' => ['nullable', 'date'],
             'gender' => ['nullable', 'string', 'max:30'],
             'business_name' => [$isB2b ? 'required' : 'nullable', 'string', 'max:255'],
@@ -373,7 +384,7 @@ class AdminCustomerController extends Controller
             'notes' => ['nullable', 'string', 'max:3000'],
         ];
 
-        $validated = $request->validate($rules);
+        $validated = $request->validate($rules, Customer::DUPLICATE_MESSAGES);
 
         // Address mapping
         if (isset($validated['street_address']) && ! isset($validated['address_line1'])) {

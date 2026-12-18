@@ -24,6 +24,17 @@ return Application::configure(basePath: dirname(__DIR__))
 
         // Security Shield: Prevent raw SQL queries, table names, and database internals from leaking to API clients
         $exceptions->render(function (QueryException $e, Request $request) {
+            // A concurrent registration can win after the validation queries finish.
+            if ($e instanceof \Illuminate\Database\UniqueConstraintViolationException) {
+                $reason = $e->errorInfo[2] ?? '';
+                if (preg_match('/customers(?:_|\.)active_(phone|email)|users(?:_|\.)email/', $reason, $match)) {
+                    $field = $match[1] ?? 'email';
+                    $message = \App\Models\Customer::DUPLICATE_MESSAGES[$field.'.unique'];
+
+                    return response()->json(['message' => $message, 'errors' => [$field => [$message]]], 422);
+                }
+            }
+
             Log::error('Database QueryException masked for security: '.$e->getMessage(), [
                 'sql' => $e->getSql(),
                 'bindings' => $e->getBindings(),

@@ -23,7 +23,7 @@
     <main>
         <strong>M.S. Enterprises</strong>
         <h1>Order #{{ $order->id }}</h1>
-        <p>Current status <strong>{{ ucfirst($order->status) }}</strong></p>
+        <p>Current status <strong>{{ ucfirst(str_replace('_', ' ', $order->status)) }}</strong></p>
         @if ($order->tracking_number)
             <p>Courier tracking number <strong>{{ $order->tracking_number }}</strong></p>
         @endif

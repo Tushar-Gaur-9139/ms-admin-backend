@@ -9,7 +9,10 @@ use App\Http\Controllers\Api\AdminUserController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\PaymentWebhookController;
 use App\Http\Controllers\Api\RoleManagementController;
-use App\Http\Controllers\Api\StoreCustomerController;
+use App\Http\Controllers\Api\StoreAuthController;
+use App\Http\Controllers\Api\StoreCatalogController;
+use App\Http\Controllers\Api\StoreOrderController;
+use App\Http\Controllers\Api\ContactInquiryController;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function (): void {
@@ -22,23 +25,38 @@ Route::prefix('v1')->group(function (): void {
         ->name('catalog-images.show');
 
     Route::prefix('auth')->group(function (): void {
-        Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:5,1');
-        Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:5,1');
-        Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:5,1');
-        Route::post('/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:5,1');
+        Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:25,1,auth:');
+        Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:25,1,auth:');
+        Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:25,1,auth:');
+        Route::post('/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:25,1,auth:');
 
-        Route::middleware(['auth:sanctum', 'throttle:60,1'])->group(function (): void {
+        Route::middleware(['auth:sanctum', 'throttle:300,1,general:'])->group(function (): void {
             Route::get('/me', [AuthController::class, 'currentUser']);
             Route::post('/logout', [AuthController::class, 'logout']);
         });
     });
 
     Route::prefix('store')->group(function (): void {
-        Route::post('/customers/register', [StoreCustomerController::class, 'register'])->middleware('throttle:15,1');
-        Route::post('/customers/lookup', [StoreCustomerController::class, 'lookup'])->middleware('throttle:30,1');
+        Route::post('/auth/register', [StoreAuthController::class, 'register'])->middleware('throttle:25,1,auth:');
+        Route::post('/auth/login', [StoreAuthController::class, 'login'])->middleware('throttle:25,1,auth:');
+        Route::get('/auth/me', [StoreAuthController::class, 'currentUser'])->middleware('auth:sanctum');
+        Route::post('/auth/logout', [StoreAuthController::class, 'logout'])->middleware('auth:sanctum');
+        Route::get('/orders', [StoreOrderController::class, 'index'])->middleware(['auth:sanctum', 'throttle:300,1,general:']);
+        Route::post('/checkout', [StoreOrderController::class, 'checkout'])->middleware(['auth:sanctum', 'throttle:50,1,checkout:']);
+        Route::get('/orders/{orderId}', [StoreOrderController::class, 'show'])->whereNumber('orderId')
+            ->middleware(['auth:sanctum', 'signed:relative', 'throttle:300,1,general:'])->name('store.orders.show');
+        Route::post('/orders/{orderId}/payment', [StoreOrderController::class, 'payment'])->whereNumber('orderId')
+            ->middleware(['auth:sanctum', 'signed:relative', 'throttle:50,1,checkout:'])->name('store.orders.payment');
+        Route::post('/contact', [ContactInquiryController::class, 'store'])->middleware('throttle:5,1,contact:');
+        Route::get('/catalog', StoreCatalogController::class)->middleware('throttle:300,1,general:');
+        Route::post('/orders/{orderId}/payment/status', [StoreOrderController::class, 'refreshPayment'])->whereNumber('orderId')
+            ->middleware(['auth:sanctum', 'signed:relative', 'throttle:30,1,payment-status:'])->name('store.orders.payment-status');
+        Route::post('/customers/register', [StoreAuthController::class, 'register'])->middleware('throttle:25,1,auth:');
     });
 
-    Route::middleware(['auth:sanctum', 'throttle:60,1'])->prefix('admin')->group(function (): void {
+    Route::middleware(['auth:sanctum', 'throttle:300,1,general:'])->prefix('admin')->group(function (): void {
+        Route::get('/inquiries', [ContactInquiryController::class, 'index']);
+        Route::patch('/inquiries/{id}/handled', [ContactInquiryController::class, 'handle'])->whereNumber('id');
         Route::get('/roles', [RoleManagementController::class, 'index']);
         Route::post('/roles', [RoleManagementController::class, 'store']);
         Route::put('/roles/{slug}', [RoleManagementController::class, 'update']);
@@ -65,6 +83,7 @@ Route::prefix('v1')->group(function (): void {
         Route::get('/orders/{customer}', [AdminOrderController::class, 'index']);
         Route::patch('/orders/{customer}/{orderId}/status', [AdminOrderController::class, 'updateStatus'])->whereNumber('orderId');
         Route::post('/orders/{customer}/{orderId}/payment', [AdminOrderController::class, 'preparePayment'])->whereNumber('orderId');
+        Route::post('/orders/{customer}/{orderId}/payment/status', [AdminOrderController::class, 'refreshPayment'])->whereNumber('orderId')->middleware('throttle:30,1,payment-status:');
         Route::post('/orders/{customer}/{orderId}/payment/offline', [AdminOrderController::class, 'recordOfflinePayment'])->whereNumber('orderId');
         Route::post('/orders/{customer}/{orderId}/payment/proof', [AdminOrderController::class, 'verifyPaymentProof'])->whereNumber('orderId');
         Route::post('/orders/{customer}/{orderId}/payment/proof-files', [AdminOrderController::class, 'uploadPaymentProof'])->whereNumber('orderId');

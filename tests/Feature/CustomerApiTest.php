@@ -154,33 +154,13 @@ it('allows any staff role to create a customer, but STRICTLY prevents non-admins
     $this->assertSoftDeleted('customers', ['id' => $customerId]);
 });
 
-it('allows public website visitors to lookup their customer status and self-register', function (): void {
-    // 1. Lookup non-existing customer
-    $lookupResponse = $this->postJson('/api/v1/store/customers/lookup', [
-        'phone' => '9111222333',
-    ]);
-    $lookupResponse->assertOk()->assertJsonPath('exists', false);
-
-    // 2. Self-register from website as B2C
-    $registerResponse = $this->postJson('/api/v1/store/customers/register', [
-        'customer_type' => 'b2c',
-        'name' => 'Rohan Mehta',
-        'phone' => '9111222333',
-        'email' => 'rohan@example.com',
-        'city' => 'Gurugram',
-    ]);
-
-    $registerResponse->assertCreated()
-        ->assertJsonPath('is_new', true)
-        ->assertJsonPath('customer.name', 'Rohan Mehta');
-
-    // 3. Lookup again, should now exist!
-    $lookupAgain = $this->postJson('/api/v1/store/customers/lookup', [
-        'phone' => '9111222333',
-    ]);
-    $lookupAgain->assertOk()
-        ->assertJsonPath('exists', true)
-        ->assertJsonPath('customer.name', 'Rohan Mehta');
+it('does not disclose customer profiles through a public phone lookup', function (): void {
+    Customer::factory()->create(['phone' => '9111222333']);
+    $this->postJson('/api/v1/store/customers/lookup', ['phone' => '9111222333'])->assertNotFound();
+    $this->postJson('/api/v1/store/customers/register', [
+        'customer_type' => 'b2c', 'name' => 'Rohan Mehta',
+        'phone' => '9111222333', 'email' => 'rohan@example.com',
+    ])->assertUnprocessable()->assertJsonValidationErrors('password');
 });
 
 it('ensures API responses never leak raw SQL queries or database internals', function (): void {

@@ -5,13 +5,118 @@ use App\Models\Customer;
 use App\Models\ItemDetail;
 use App\Models\Role;
 use App\Models\User;
+use App\Services\OrderPaymentService;
 use App\Services\OrderTrackingService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 
 uses(RefreshDatabase::class);
+
+function storeCheckoutPayload(ItemDetail $item): array
+{
+    return [
+        'request_id' => Str::uuid()->toString(), 'order_mode' => 'cart', 'payment_preference' => 'cod',
+        'lines' => [['item_id' => $item->id, 'quantity' => 2, 'unit_price' => '42.50']],
+        'customer' => [
+            'name' => 'Store Customer', 'phone' => '9812345678', 'email' => 'store@example.com',
+            'customer_type' => 'b2c', 'address_line1' => '12 Market Road',
+            'city' => 'Delhi', 'state' => 'Delhi', 'pincode' => '110001',
+        ],
+    ];
+}
+
+it('places a website order once and exposes it to the admin order flow', function (): void {
+    Queue::fake();
+    $shopper = User::factory()->create(['is_active' => true, 'customer_id' => Customer::factory()->create()->id]);
+    $this->actingAs($shopper);
+    $item = ItemDetail::factory()->create(['quantity' => 3, 'sell_price' => '42.50', 'status' => true]);
+    $payload = storeCheckoutPayload($item);
+    $response = $this->postJson('/api/v1/store/checkout', $payload)->assertOk()
+        ->assertJsonPath('order.total_paise', 8500)->assertJsonPath('order.payment_status', 'unpaid')
+        ->assertJsonPath('order.source', 'website');
+    $orderId = $response->json('order.id');
+    $this->postJson('/api/v1/store/checkout', $payload)->assertOk()->assertJsonPath('order.id', $orderId);
+    expect($item->refresh()->quantity)->toBe(1);
+    $this->assertDatabaseCount('admin_orders', 1);
+    $this->getJson($response->json('order.receipt_url'))->assertOk()->assertJsonPath('order.id', $orderId);
+    $this->getJson('/api/v1/store/orders/'.$orderId)->assertForbidden();
+    $this->postJson('/api/v1/store/orders/'.$orderId.'/payment')->assertForbidden();
+
+    $customerId = DB::table('admin_orders')->where('id', $orderId)->value('customer_id');
+    $this->actingAs(User::factory()->create(['role' => 'admin', 'is_active' => true]));
+    $this->getJson('/api/v1/admin/orders/'.$customerId)->assertOk()
+        ->assertJsonPath('orders.data.0.id', $orderId)
+        ->assertJsonPath('orders.data.0.delivery_address.address_line1', '12 Market Road');
+    $this->patchJson('/api/v1/admin/orders/'.$customerId.'/'.$orderId.'/status', ['status' => 'processing'])->assertOk();
+    $this->actingAs($shopper)->getJson($response->json('order.receipt_url'))->assertOk()->assertJsonPath('order.status', 'processing');
+});
+
+it('rejects changed checkout retries and prevents overselling between buyers', function (): void {
+    Queue::fake();
+    $shopper = User::factory()->create(['is_active' => true, 'customer_id' => Customer::factory()->create()->id]);
+    $this->actingAs($shopper);
+    $item = ItemDetail::factory()->create(['quantity' => 2, 'sell_price' => '42.50', 'status' => true]);
+    $payload = storeCheckoutPayload($item);
+    $this->postJson('/api/v1/store/checkout', $payload)->assertOk();
+    $payload['lines'][0]['quantity'] = 1;
+    $this->postJson('/api/v1/store/checkout', $payload)->assertConflict();
+    $payload['request_id'] = Str::uuid()->toString();
+    $this->postJson('/api/v1/store/checkout', $payload)->assertUnprocessable();
+    $this->assertDatabaseCount('admin_orders', 1);
+    expect($item->refresh()->quantity)->toBe(0);
+});
+
+it('rejects inactive parts and stale reviewed prices without creating orders', function (): void {
+    Queue::fake();
+    $shopper = User::factory()->create(['is_active' => true, 'customer_id' => Customer::factory()->create()->id]);
+    $this->actingAs($shopper);
+    $item = ItemDetail::factory()->create(['quantity' => 3, 'sell_price' => '42.50', 'status' => false]);
+    $payload = storeCheckoutPayload($item);
+    $this->postJson('/api/v1/store/checkout', $payload)->assertUnprocessable();
+    $item->update(['status' => true, 'sell_price' => '50.00']);
+    $this->postJson('/api/v1/store/checkout', $payload)->assertUnprocessable();
+    $this->assertDatabaseCount('admin_orders', 0);
+    $this->assertDatabaseCount('store_checkouts', 0);
+    expect($item->refresh()->quantity)->toBe(3);
+});
+
+it('does not overwrite an existing customer profile from authenticated checkout', function (): void {
+    Queue::fake();
+    $shopper = User::factory()->create(['is_active' => true, 'customer_id' => Customer::factory()->create()->id]);
+    $this->actingAs($shopper);
+    $customer = Customer::factory()->create(['phone' => '9812345678', 'email' => 'store@example.com', 'name' => 'Original', 'is_active' => true]);
+    $shopper->customer()->associate($customer);
+    $shopper->save();
+    $shopper->unsetRelation('customer');
+    $item = ItemDetail::factory()->create(['quantity' => 3, 'sell_price' => '42.50', 'status' => true]);
+    $this->postJson('/api/v1/store/checkout', storeCheckoutPayload($item))->assertOk();
+    expect($customer->refresh()->name)->toBe('Original');
+    $this->assertDatabaseHas('admin_orders', ['customer_id' => $customer->id, 'source' => 'website']);
+});
+
+it('keeps online orders unpaid and reuses the payment service through a private link', function (): void {
+    Queue::fake();
+    $shopper = User::factory()->create(['is_active' => true, 'customer_id' => Customer::factory()->create()->id]);
+    $this->actingAs($shopper);
+    $item = ItemDetail::factory()->create(['quantity' => 3, 'sell_price' => '42.50', 'status' => true]);
+    $payload = storeCheckoutPayload($item);
+    $payload['payment_preference'] = 'online';
+    $response = $this->postJson('/api/v1/store/checkout', $payload)->assertOk()
+        ->assertJsonPath('order.payment_status', 'unpaid')->assertJsonPath('order.paid_paise', 0)
+        ->assertJsonPath('order.status', 'pending_payment');
+    $orderId = $response->json('order.id');
+    $customerId = DB::table('admin_orders')->where('id', $orderId)->value('customer_id');
+    $this->partialMock(OrderPaymentService::class, function ($mock) use ($customerId, $orderId): void {
+        $mock->shouldReceive('prepare')->once()->with($customerId, $orderId)
+            ->andReturn(['status' => 'pending', 'share_url' => 'https://example.test/payment']);
+    });
+    $this->postJson($response->json('order.payment_url'))->assertOk()->assertJsonPath('payment.status', 'pending');
+    $this->assertDatabaseCount('admin_orders', 1);
+    expect($item->refresh()->quantity)->toBe(1);
+});
 
 it('persists quantity changes per staff member and customer', function (): void {
     $staff = User::factory()->create(['role' => 'admin', 'is_active' => true]);

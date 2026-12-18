@@ -2,8 +2,10 @@
 
 use App\Models\Role;
 use App\Models\User;
+use App\Services\OrderPaymentService;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Str;
 use Symfony\Component\Console\Command\Command;
 
@@ -35,3 +37,10 @@ Artisan::command('users:assign-role {email} {role}', function (string $email, st
 
     return Command::SUCCESS;
 })->purpose('Assign an approved role to an existing account');
+
+Artisan::command('payments:expire-checkouts', function (): void {
+    $count = app(OrderPaymentService::class)->expireUnpaidCheckouts();
+    $this->info("Expired {$count} unpaid checkouts.");
+})->purpose('Release old unpaid checkouts only after payment status is safe');
+
+Schedule::command('payments:expire-checkouts')->hourly()->withoutOverlapping();

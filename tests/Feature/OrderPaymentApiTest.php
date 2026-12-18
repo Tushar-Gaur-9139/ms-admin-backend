@@ -3,6 +3,7 @@
 use App\Models\Customer;
 use App\Models\ItemDetail;
 use App\Models\User;
+use App\Services\OrderPaymentService;
 use App\Services\OrderTrackingService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
@@ -485,4 +486,103 @@ it('returns customers to a verified thank-you page with the remaining installmen
     $this->assertDatabaseCount('order_payment_events', 2);
     $this->getJson($this->ordersUrl)->assertOk()->assertJsonPath('orders.data.0.payment.paid_amount', 2000);
     Http::assertSentCount(5);
+});
+
+it('checks payment status without creating a new link and recovers a missed capture notification', function (): void {
+    DB::table('admin_orders')->where('id', $this->orderId)->update(['status' => 'pending_payment', 'source' => 'website', 'payment_preference' => 'online']);
+    $refreshUrl = $this->paymentUrl.'/status';
+    $link = $this->link;
+    $unavailable = false;
+    Http::fake(function (Request $request) use (&$link, &$unavailable) {
+        if ($unavailable) {
+            return Http::failedConnection();
+        }
+        if ($request->method() === 'POST') {
+            $link['reference_id'] = $request['reference_id'];
+
+            return Http::response($link);
+        }
+        if (str_contains($request->url(), '/payments/pay_recovered')) {
+            return Http::response([
+                'id' => 'pay_recovered', 'order_id' => 'order_123', 'amount' => 4250,
+                'currency' => 'INR', 'captured' => true, 'status' => 'captured', 'amount_refunded' => 0,
+            ]);
+        }
+        if (str_contains($request->url(), '/payment_links/plink_123')) {
+            return Http::response($link);
+        }
+
+        return Http::response(['payment_links' => []]);
+    });
+    $this->postJson($refreshUrl)->assertOk()->assertJsonPath('payment', null);
+    $this->assertDatabaseCount('order_payment_attempts', 0);
+    Http::assertNothingSent();
+    $this->postJson($this->paymentUrl)->assertOk();
+    $link = [...$link, 'status' => 'paid', 'amount_paid' => 4250, 'payments' => [['payment_id' => 'pay_recovered']]];
+    $this->postJson($refreshUrl)->assertOk()->assertJsonPath('payment.status', 'paid')
+        ->assertJsonPath('payment.status_details.can_pay', false);
+    $this->assertDatabaseCount('order_payment_attempts', 1);
+    expect(Http::recorded(fn (Request $request): bool => $request->method() === 'POST'))->toHaveCount(1);
+    $this->assertDatabaseHas('admin_orders', ['id' => $this->orderId, 'status' => 'placed']);
+    $this->assertDatabaseHas('admin_order_status_changes', ['order_id' => $this->orderId, 'status' => 'placed']);
+    $unavailable = true;
+    $this->postJson($refreshUrl)->assertStatus(502);
+    $this->getJson($this->ordersUrl)->assertOk()->assertJsonPath('orders.data.0.payment.status', 'paid');
+});
+
+it('accepts a newer late authorization after a failed attempt without allowing a second collection', function (): void {
+    $link = $this->link;
+    Http::fake(function (Request $request) use (&$link) {
+        if ($request->method() === 'POST') {
+            $link['reference_id'] = $request['reference_id'];
+
+            return Http::response($link);
+        }
+
+        return Http::response(['payment_links' => [$link]]);
+    });
+    $this->postJson($this->paymentUrl)->assertOk();
+    $payment = ['id' => 'pay_late', 'order_id' => 'order_123', 'amount' => 4250, 'currency' => 'INR'];
+    $sendWebhook = $this->sendWebhook;
+    $sendWebhook('payment.failed', ['payment' => ['entity' => [...$payment, 'status' => 'failed']]], 'failed-late-auth', timestamp: 100)->assertNoContent();
+    $sendWebhook('payment.authorized', ['payment' => ['entity' => [...$payment, 'status' => 'authorized']]], 'authorized-after-failure', timestamp: 101)->assertNoContent();
+    $this->getJson($this->ordersUrl)->assertOk()->assertJsonPath('orders.data.0.payment.status', 'processing')
+        ->assertJsonPath('orders.data.0.payment.status_details.can_pay', false)
+        ->assertJsonPath('orders.data.0.payment.checkout_url', null);
+    $this->postJson($this->paymentUrl, ['amount_paise' => 4250, 'request_id' => (string) Str::uuid()])->assertConflict();
+    $this->assertDatabaseCount('order_payment_attempts', 1);
+});
+
+it('expires abandoned unpaid checkouts once and restores stock without creating payments', function (): void {
+    $itemId = DB::table('admin_order_items')->where('order_id', $this->orderId)->value('item_id');
+    $before = ItemDetail::findOrFail($itemId)->quantity;
+    DB::table('admin_orders')->where('id', $this->orderId)->update([
+        'status' => 'pending_payment', 'source' => 'website', 'payment_preference' => 'online',
+        'created_at' => now('UTC')->subDays(9),
+    ]);
+    Http::fake();
+    $service = app(OrderPaymentService::class);
+    expect($service->expireUnpaidCheckouts())->toBe(1);
+    expect($service->expireUnpaidCheckouts())->toBe(0);
+    expect(ItemDetail::findOrFail($itemId)->quantity)->toBe($before + 1);
+    $this->postJson($this->paymentUrl)->assertConflict();
+    Http::assertNothingSent();
+    $this->assertDatabaseCount('order_payment_attempts', 0);
+});
+
+it('does not release stock when a payment link is still active', function (): void {
+    Http::fake(function (Request $request) {
+        if ($request->method() === 'POST') {
+            return Http::response([...$this->link, 'reference_id' => $request['reference_id']]);
+        }
+        if (str_contains($request->url(), '/payment_links/plink_123')) {
+            return Http::response([...$this->link, 'reference_id' => DB::table('order_payment_attempts')->value('reference')]);
+        }
+
+        return Http::response(['payment_links' => []]);
+    });
+    $this->postJson($this->paymentUrl)->assertOk();
+    DB::table('admin_orders')->where('id', $this->orderId)->update(['status' => 'pending_payment', 'created_at' => now('UTC')->subDays(9)]);
+    expect(app(OrderPaymentService::class)->expireUnpaidCheckouts())->toBe(0);
+    $this->assertDatabaseHas('admin_orders', ['id' => $this->orderId, 'status' => 'pending_payment']);
 });

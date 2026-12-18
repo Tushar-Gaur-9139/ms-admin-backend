@@ -10,10 +10,10 @@ Route::get('/', function () {
 });
 
 Route::get('/track-order/{orderId}', OrderTrackingController::class)
-    ->whereNumber('orderId')->middleware(['signed:relative', 'throttle:30,1'])->name('orders.track');
+    ->whereNumber('orderId')->middleware(['signed:relative', 'throttle:150,1,tracking:'])->name('orders.track');
 
 Route::get('/pay-order/{reference}', OrderPaymentLinkController::class)
-    ->where('reference', 'mse_[a-f0-9-]{36}')->middleware(['signed:relative', 'throttle:30,1'])->name('orders.open-payment');
+    ->where('reference', 'mse_[a-f0-9-]{36}')->middleware(['signed:relative', 'throttle:150,1,tracking:'])->name('orders.open-payment');
 
 Route::get('/payment/thank-you/{reference}', PaymentReturnController::class)
-    ->where('reference', 'mse_[a-f0-9-]{36}')->middleware('throttle:30,1')->name('orders.payment-return');
+    ->where('reference', 'mse_[a-f0-9-]{36}')->middleware('throttle:150,1,tracking:')->name('orders.payment-return');

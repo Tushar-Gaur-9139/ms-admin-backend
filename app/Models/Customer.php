@@ -14,6 +14,22 @@ class Customer extends Model
     /** @use HasFactory<CustomerFactory> */
     use HasFactory, SoftDeletes;
 
+    protected $hidden = ['active_phone', 'active_email'];
+
+    public const DUPLICATE_MESSAGES = [
+        'phone.unique' => 'Duplicate mobile number. This number is already registered.',
+        'email.unique' => 'Duplicate email address. This email is already registered.',
+    ];
+
+    public static function localPhone(mixed $phone): mixed
+    {
+        if (! is_string($phone)) {
+            return $phone;
+        }
+
+        return preg_replace('/^\+?91(?=[0-9]{10}$)/', '', preg_replace('/[ ()-]/', '', $phone));
+    }
+
     public const TYPE_B2C = 'b2c';
 
     public const TYPE_B2B = 'b2b';

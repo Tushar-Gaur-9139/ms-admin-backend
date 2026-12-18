@@ -12,7 +12,7 @@ class OrderTrackingController extends Controller
 {
     public function __invoke(Request $request, int $orderId, OrderTrackingService $tracking, OrderPaymentService $payments): Response
     {
-        $order = DB::table('admin_orders')->select(['id', 'status', 'tracking_number', 'created_at'])->find($orderId);
+        $order = DB::table('admin_orders')->select(['id', 'status', 'tracking_number', 'created_at', 'source', 'payment_preference'])->find($orderId);
         abort_unless($order, 404);
         $payment = $payments->summaries([$orderId])->get($orderId);
         $headers = ['Cache-Control' => 'private, no-store', 'Referrer-Policy' => 'no-referrer', 'Vary' => 'X-Order-Payment-Status'];

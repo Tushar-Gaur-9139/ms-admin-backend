@@ -46,6 +46,11 @@ class BusinessAlertService
 
     public function orderStatusChanged(Customer $customer, int $orderId, string $status, string $trackingLink): void
     {
+        $delivery = DB::table('admin_orders')->where('id', $orderId)->value('delivery_address');
+        if ($delivery) {
+            $customer = clone $customer;
+            $customer->email = json_decode($delivery, true)['email'] ?? $customer->email;
+        }
         if (config('business_alerts.customer_email') && filter_var($customer->email, FILTER_VALIDATE_EMAIL)) {
             $label = ucfirst($status);
             $this->queue(new SendBusinessAlert(

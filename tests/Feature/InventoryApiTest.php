@@ -18,6 +18,39 @@ beforeEach(function (): void {
     $this->actingAs(User::factory()->create(['role' => 'admin', 'is_active' => true]));
 });
 
+it('changes website visibility without changing stock or prices', function (): void {
+    $item = ItemDetail::factory()->create(['status' => true, 'quantity' => 12, 'sell_price' => '200.00']);
+    $url = '/api/v1/admin/inventory/'.$item->id;
+
+    $this->putJson($url, ['status' => false])->assertOk()->assertJsonPath('item.status', false);
+    $this->getJson('/api/v1/store/catalog')->assertOk()->assertJsonMissing(['id' => $item->id, 'name' => $item->name]);
+    $this->getJson('/api/v1/admin/inventory')->assertOk()->assertJsonCount(1, 'items.data');
+    $this->putJson($url, ['status' => true])->assertOk()->assertJsonPath('item.status', true);
+    $this->getJson('/api/v1/store/catalog')->assertOk()->assertJsonPath('items.0.id', $item->id);
+    expect($item->refresh()->quantity)->toBe(12);
+    expect($item->sell_price)->toBe('200.00');
+});
+
+it('serves only active public catalogue fields to guests', function (): void {
+    ItemDetail::factory()->create(['status' => true, 'quantity' => 0]);
+    ItemDetail::factory()->create(['status' => false]);
+    $deleted = ItemDetail::factory()->create(['status' => true]);
+    $deleted->delete();
+    auth()->forgetGuards();
+
+    $this->getJson('/api/v1/store/catalog')->assertOk()
+        ->assertJsonCount(1, 'items')->assertJsonPath('items.0.quantity', 0)
+        ->assertJsonMissingPath('items.0.buy_price')
+        ->assertJsonMissingPath('items.0.alert_quantity');
+});
+
+it('rejects unauthorized website visibility updates', function (): void {
+    $item = ItemDetail::factory()->create(['status' => true]);
+    $this->actingAs(User::factory()->create(['role' => 'staff', 'is_active' => true]));
+    $this->putJson('/api/v1/admin/inventory/'.$item->id, ['status' => false])->assertForbidden();
+    expect($item->refresh()->status)->toBeTrue();
+});
+
 it('creates company-owned products and validates model numbers per product', function (): void {
     $brandId = $this->postJson('/api/v1/admin/brands', ['name' => 'Catalog Company'])
         ->assertCreated()->json('brand.id');

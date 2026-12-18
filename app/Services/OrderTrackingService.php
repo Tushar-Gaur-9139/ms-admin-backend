@@ -39,7 +39,7 @@ class OrderTrackingService
 
     public function timeline(object $order, Collection $changes): Collection
     {
-        return $changes->prepend((object) ['status' => 'placed', 'created_at' => $order->created_at])
+        return $changes->prepend((object) ['status' => ($order->payment_preference ?? null) === 'online' && ($order->source ?? null) === 'website' ? 'pending_payment' : 'placed', 'created_at' => $order->created_at])
             ->map(function (object $change): object {
                 $change->created_at = Carbon::parse($change->created_at, 'UTC')->toISOString();
 

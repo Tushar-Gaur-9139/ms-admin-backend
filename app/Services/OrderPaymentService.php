@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Customer;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -40,10 +41,10 @@ class OrderPaymentService
         if ($attempts->isNotEmpty()) {
             $ids = $attempts->pluck('id')->all();
             $refunds = DB::table('order_payment_refunds')->whereIn('payment_attempt_id', $ids)->latest('id')
-                ->get(['payment_attempt_id', 'gateway_refund_id', 'status', 'amount'])->groupBy('payment_attempt_id');
+                ->get(['payment_attempt_id', 'gateway_refund_id', 'status', 'amount', 'created_at', 'updated_at'])->groupBy('payment_attempt_id');
+            $events = DB::table('order_payment_events')->whereIn('payment_attempt_id', $ids)->latest('id')
+                ->get(['payment_attempt_id', 'status', 'applied', 'created_at', 'occurred_at'])->groupBy('payment_attempt_id');
             if ($includeHistory) {
-                $events = DB::table('order_payment_events')->whereIn('payment_attempt_id', $ids)->latest('id')
-                    ->get(['payment_attempt_id', 'status', 'applied', 'created_at', 'occurred_at'])->groupBy('payment_attempt_id');
                 $staffIds = $attempts->pluck('recorded_by')->merge($attempts->pluck('proof_verified_by'))->filter()->unique()->all();
                 $recorders = DB::table('users')->whereIn('id', $staffIds)->pluck('name', 'id');
                 $proofFiles = DB::table('order_payment_proof_files as files')
@@ -97,6 +98,8 @@ class OrderPaymentService
             $summary['refunds'] = $captured->flatMap(fn (object $attempt) => $refunds->get($attempt->id, collect()))->map(fn (object $refund): array => [
                 'status' => $refund->status,
                 'amount' => (int) $refund->amount,
+                'tracking_id' => $refund->gateway_refund_id,
+                'updated_at' => Carbon::parse($refund->updated_at, 'UTC')->toISOString(),
             ]);
             if ($includeHistory) {
                 $summary['proof_options'] = $attempts->values()->map(fn (object $attempt): array => [
@@ -130,8 +133,74 @@ class OrderPaymentService
                 ]);
             }
 
+            $summary['activity'] = $attempts->values()->map(fn (object $attempt): array => [
+                'tracking_id' => $attempt->reference,
+                'status' => $attempt->status,
+                'amount' => (int) $attempt->amount,
+                'method' => $attempt->method,
+                'created_at' => Carbon::parse($attempt->created_at, 'UTC')->toISOString(),
+                'updated_at' => Carbon::parse($attempt->updated_at, 'UTC')->toISOString(),
+                'events' => $events->get($attempt->id, collect())->map(fn (object $event): array => [
+                    'status' => $event->status,
+                    'label' => PaymentStatusDetails::forPayment(['status' => $event->status])['label'],
+                    'applied' => (bool) $event->applied,
+                    'at' => Carbon::parse($event->occurred_at ?? $event->created_at, 'UTC')->toISOString(),
+                    'received_at' => Carbon::parse($event->created_at, 'UTC')->toISOString(),
+                ]),
+            ]);
+            $summary['status_details'] = PaymentStatusDetails::forPayment($summary);
+
             return $summary;
         });
+    }
+
+    public function expireUnpaidCheckouts(): int
+    {
+        $expired = 0;
+        $orders = DB::table('admin_orders')->where('status', 'pending_payment')
+            ->where('created_at', '<', now('UTC')->subDays(8))->orderBy('id')->limit(100)->get();
+        foreach ($orders as $order) {
+            try {
+                $this->refreshStatus($order->customer_id, $order->id);
+            } catch (\Throwable $error) {
+                report($error);
+
+                continue;
+            }
+            $expired += DB::transaction(function () use ($order): int {
+                $current = DB::table('admin_orders')->where('id', $order->id)->lockForUpdate()->first();
+                if ($current->status !== 'pending_payment'
+                    || DB::table('order_payment_attempts')->where('order_id', $order->id)->whereNotIn('status', self::CLOSED)->exists()) {
+                    return 0;
+                }
+                $items = DB::table('admin_order_items')->where('order_id', $order->id)->orderBy('item_id')->get();
+                foreach ($items as $item) {
+                    abort_unless(app(InventoryStockService::class)->receive($item->item_id, $item->quantity), 409, 'Stock release needs review.');
+                }
+                DB::table('admin_orders')->where('id', $order->id)->update(['status' => 'checkout_expired']);
+                DB::table('admin_order_status_changes')->insert([
+                    'order_id' => $order->id, 'status' => 'checkout_expired', 'created_at' => now('UTC'),
+                ]);
+
+                return 1;
+            }, 3);
+        }
+
+        return $expired;
+    }
+
+    public function refreshStatus(int $customerId, int $orderId): void
+    {
+        abort_unless(DB::table('admin_orders')->where('customer_id', $customerId)->where('id', $orderId)->exists(), 404);
+        $attempts = DB::table('order_payment_attempts')->where('order_id', $orderId)->where('mode', 'online')
+            ->whereNotNull('gateway_link_id')->whereNotIn('status', ['refunded'])->orderBy('id')->get();
+        foreach ($attempts as $attempt) {
+            $gateway = $this->gateway($attempt->provider);
+            abort_unless($gateway?->configured(), 503, 'Payment status is temporarily unavailable. Do not pay again if your account was debited.');
+            $update = $gateway->checkout($attempt->reference, (int) $attempt->amount, $attempt->currency,
+                'M.S. Enterprises order #'.$orderId, $attempt->gateway_link_id);
+            $this->apply($attempt, $update);
+        }
     }
 
     public function verifyProof(int $customerId, int $orderId, int $staffId, string $trackingId, string $paymentId): array
@@ -162,10 +231,13 @@ class OrderPaymentService
     public function prepare(int $customerId, int $orderId, ?int $requestedAmount = null, ?string $requestId = null, ?int $advancePercent = null): array
     {
         abort_if($advancePercent !== null && $requestedAmount === null, 422, 'An amount is required for an advance payment.');
+        $orderState = DB::table('admin_orders')->where('customer_id', $customerId)->where('id', $orderId)->value('status');
+        abort_if(in_array($orderState, ['checkout_expired', 'payment_review'], true), 409, 'This checkout is closed or needs review. Do not pay again; contact support.');
         $requestId = $requestId === null ? null : strtolower($requestId);
         $attempt = DB::transaction(function () use ($customerId, $orderId, $requestedAmount, $requestId, $advancePercent): object {
             $order = DB::table('admin_orders')->where('customer_id', $customerId)->lockForUpdate()->find($orderId);
             abort_unless($order, 404);
+            abort_if(in_array($order->status, ['checkout_expired', 'payment_review'], true), 409, 'Checkout is closed or needs review. Contact support.');
             $attempts = DB::table('order_payment_attempts')->where('order_id', $orderId);
             if ($requestId !== null && $existing = (clone $attempts)->where('installment_request_id', $requestId)->first()) {
                 abort_unless($existing->mode === 'online' && $requestedAmount === (int) $existing->amount
@@ -270,6 +342,7 @@ class OrderPaymentService
             $attempt = DB::transaction(function () use ($customerId, $orderId, $staffId, $method, $reference, $requestedAmount, $requestId, $advancePercent): object {
                 $order = DB::table('admin_orders')->where('customer_id', $customerId)->lockForUpdate()->find($orderId);
                 abort_unless($order, 404);
+                abort_if(in_array($order->status, ['checkout_expired', 'payment_review'], true), 409, 'Checkout is closed or needs review. Contact support.');
                 $attempts = DB::table('order_payment_attempts');
                 $orderAttempts = (clone $attempts)->where('order_id', $orderId);
                 $receipt = (clone $orderAttempts)->where('mode', 'offline')->where('method', $method);
@@ -430,6 +503,22 @@ class OrderPaymentService
                 ]);
             }
 
+            $order = DB::table('admin_orders')->find($current->order_id);
+            if ($order->status === 'checkout_expired' && $update['status'] === 'paid') {
+                DB::table('admin_orders')->where('id', $order->id)->update(['status' => 'payment_review']);
+            }
+            if ($order->status === 'pending_payment' && $update['status'] === 'paid' && ($this->summaries([$order->id])->get($order->id)['status'] ?? null) === 'paid'
+                && ! DB::table('order_payment_attempts')->where('order_id', $order->id)->where('refunded_amount', '>', 0)->exists()) {
+                DB::table('admin_orders')->where('id', $order->id)->update(['status' => 'placed']);
+                DB::table('admin_order_status_changes')->insert([
+                    'order_id' => $order->id, 'user_id' => null, 'status' => 'placed', 'created_at' => now('UTC'),
+                ]);
+                $customer = Customer::find($order->customer_id);
+                if ($customer) {
+                    app(BusinessAlertService::class)->orderPlaced($customer, $order->id);
+                }
+            }
+
             return (object) array_replace((array) $current, $fields);
         }, 3);
     }
@@ -501,7 +590,7 @@ class OrderPaymentService
         $timestamp = $update['occurred_at'];
         abort_unless(is_string($paymentId) && $paymentId !== '' && is_int($timestamp) && $timestamp > 0, 422, 'Invalid payment activity.');
         if ($attempt->status === 'review' || $timestamp < (int) $attempt->activity_at
-            || ($attempt->status === 'failed' && $attempt->activity_payment_id === $paymentId && $status === 'processing')
+            || ($attempt->status === 'failed' && $attempt->activity_payment_id === $paymentId && $status === 'processing' && $timestamp === (int) $attempt->activity_at)
             || ($attempt->status === 'processing' && $attempt->activity_payment_id !== $paymentId && $status === 'failed')) {
             return [];
         }
