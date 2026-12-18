@@ -9,6 +9,21 @@ echo "Starting MS Enterprises backend..."
 : "${DB_PASSWORD:?DB_PASSWORD is required}"
 : "${ADMIN_EMAIL:?ADMIN_EMAIL is required}"
 : "${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}"
+# phpMyAdmin security configuration
+: "${PMA_AUTH_USER:?PMA_AUTH_USER is required}"
+: "${PMA_AUTH_PASSWORD:?PMA_AUTH_PASSWORD is required}"
+: "${PMA_BLOWFISH_SECRET:?PMA_BLOWFISH_SECRET is required}"
+
+if [ "${#PMA_BLOWFISH_SECRET}" -ne 32 ]; then
+    echo "PMA_BLOWFISH_SECRET must be exactly 32 characters."
+    exit 1
+fi
+
+printf '%s\n' "$PMA_AUTH_PASSWORD" | htpasswd -ciB \
+    /etc/apache2/.phpmyadmin-htpasswd "$PMA_AUTH_USER"
+
+chown root:www-data /etc/apache2/.phpmyadmin-htpasswd
+chmod 640 /etc/apache2/.phpmyadmin-htpasswd
 
 # Restrict database credentials to SQL-safe characters.
 if [[ ! "$DB_PASSWORD" =~ ^[a-zA-Z0-9_-]{16,}$ ]]; then

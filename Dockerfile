@@ -5,6 +5,8 @@ WORKDIR /var/www/html
 
 RUN apt-get update && apt-get install -y \
     git \
+    curl \
+    apache2-utils \
     unzip \
     supervisor \
     default-mysql-server \
@@ -45,6 +47,21 @@ RUN mkdir -p storage/framework/cache/data \
     && chown -R www-data:www-data storage bootstrap/cache \
     && chown mysql:mysql /run/mysqld
 
+# Install phpMyAdmin
+RUN mkdir -p /opt/phpmyadmin \
+    && curl -fsSL https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-all-languages.tar.gz \
+    -o /tmp/phpmyadmin.tar.gz \
+    && tar -xzf /tmp/phpmyadmin.tar.gz \
+    --strip-components=1 -C /opt/phpmyadmin \
+    && rm /tmp/phpmyadmin.tar.gz \
+    && mkdir -p /opt/phpmyadmin/tmp \
+    && chown www-data:www-data /opt/phpmyadmin/tmp
+
+# Configure phpMyAdmin Apache routing
+COPY docker/phpmyadmin.conf /etc/apache2/conf-available/phpmyadmin.conf
+
+RUN a2enconf phpmyadmin
+COPY docker/phpmyadmin-config.php /opt/phpmyadmin/config.inc.php
 COPY docker/mysql.cnf /etc/mysql/conf.d/demo.cnf
 COPY docker/supervisord.conf /etc/supervisor/conf.d/app.conf
 COPY docker/start.sh /usr/local/bin/start.sh
