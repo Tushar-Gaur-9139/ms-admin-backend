@@ -62,13 +62,17 @@ COPY docker/phpmyadmin.conf /etc/apache2/conf-available/phpmyadmin.conf
 
 RUN a2enconf phpmyadmin
 COPY docker/phpmyadmin-config.php /opt/phpmyadmin/config.inc.php
+COPY docker/apache-mpm.conf /etc/apache2/mods-available/mpm_prefork.conf
+COPY docker/php-memory.ini /usr/local/etc/php/conf.d/99-memory.ini
 COPY docker/mysql.cnf /etc/mysql/conf.d/demo.cnf
 COPY docker/supervisord.conf /etc/supervisor/conf.d/app.conf
 COPY docker/start.sh /usr/local/bin/start.sh
+COPY docker/monitor.sh /usr/local/bin/monitor.sh
+RUN sed -i 's/\r$//' /usr/local/bin/monitor.sh
 
 RUN sed -i 's/\r$//' /usr/local/bin/start.sh \
     && chmod +x /usr/local/bin/start.sh
 
 EXPOSE 10000
 
-CMD ["/usr/local/bin/start.sh"]
+CMD ["/bin/bash", "/usr/local/bin/start.sh"]

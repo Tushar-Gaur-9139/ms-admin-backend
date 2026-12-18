@@ -4,6 +4,17 @@
 set -euo pipefail
 
 echo "Starting MS Enterprises backend..."
+echo "Startup time: $(date -u)"
+echo "PHP version:"
+php -v
+
+echo "Container memory limit:"
+if [ -r /sys/fs/cgroup/memory.max ]; then
+    cat /sys/fs/cgroup/memory.max
+fi
+
+echo "Available disk space:"
+df -h /var/lib/mysql
 
 : "${APP_KEY:?APP_KEY is required}"
 : "${DB_PASSWORD:?DB_PASSWORD is required}"
@@ -103,7 +114,9 @@ if (!$user->exists) {
 }
 '
 
-php artisan storage:link
+if [ ! -L public/storage ]; then
+    php artisan storage:link
+fi
 php artisan config:cache
 
 chown -R www-data:www-data storage bootstrap/cache
@@ -113,7 +126,8 @@ echo "Stopping temporary database server..."
 mariadb-admin --protocol=socket -u root shutdown
 wait "$MYSQL_PID"
 trap - EXIT
-
+echo "Validating Apache configuration..."
+apache2ctl configtest
 echo "Starting application services..."
 
 exec /usr/bin/supervisord -c /etc/supervisor/conf.d/app.conf
