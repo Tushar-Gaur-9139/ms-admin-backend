@@ -7,12 +7,12 @@ use App\Http\Controllers\Api\AdminOrderController;
 use App\Http\Controllers\Api\AdminReportController;
 use App\Http\Controllers\Api\AdminUserController;
 use App\Http\Controllers\Api\AuthController;
+use App\Http\Controllers\Api\ContactInquiryController;
 use App\Http\Controllers\Api\PaymentWebhookController;
 use App\Http\Controllers\Api\RoleManagementController;
 use App\Http\Controllers\Api\StoreAuthController;
 use App\Http\Controllers\Api\StoreCatalogController;
 use App\Http\Controllers\Api\StoreOrderController;
-use App\Http\Controllers\Api\ContactInquiryController;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function (): void {
@@ -106,6 +106,7 @@ Route::prefix('v1')->group(function (): void {
 
         // ── Spare Parts Inventory ────────────────────────────────────────────
         Route::get('/inventory', [AdminInventoryController::class, 'index']);
+        Route::patch('/inventory/{item}/hero', [AdminInventoryController::class, 'setHero'])->whereNumber('item');
         Route::get('/inventory/products', [AdminInventoryController::class, 'products']);
         Route::post('/inventory/products', [AdminInventoryController::class, 'storeProduct']);
         Route::put('/inventory/products/{product}', [AdminInventoryController::class, 'updateProduct']);

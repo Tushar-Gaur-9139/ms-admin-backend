@@ -32,7 +32,8 @@ it('changes website visibility without changing stock or prices', function (): v
 });
 
 it('serves only active public catalogue fields to guests', function (): void {
-    ItemDetail::factory()->create(['status' => true, 'quantity' => 0]);
+    $item = ItemDetail::factory()->create(['status' => true, 'quantity' => 0]);
+    $item->brand->update(['logo' => '/api/v1/brand-logos/example.png']);
     ItemDetail::factory()->create(['status' => false]);
     $deleted = ItemDetail::factory()->create(['status' => true]);
     $deleted->delete();
@@ -40,6 +41,7 @@ it('serves only active public catalogue fields to guests', function (): void {
 
     $this->getJson('/api/v1/store/catalog')->assertOk()
         ->assertJsonCount(1, 'items')->assertJsonPath('items.0.quantity', 0)
+        ->assertJsonPath('items.0.brand.logo', '/api/v1/brand-logos/example.png')
         ->assertJsonMissingPath('items.0.buy_price')
         ->assertJsonMissingPath('items.0.alert_quantity');
 });
