@@ -167,7 +167,34 @@ class AdminInventoryController extends Controller
             ->orderBy('name')->orderBy('id')
             ->paginate($filters['per_page'] ?? 25);
 
-        return response()->json(['items' => $page, 'stats' => $stats]);
+        return response()->json([
+            'items' => $page, 'stats' => $stats,
+            'hero_item_id' => DB::table('storefront_settings')->where('id', 1)->value('hero_item_id'),
+        ]);
+    }
+
+    public function setHero(Request $request, ItemDetail $item): JsonResponse
+    {
+        $this->authorizeWrite($request);
+
+        DB::transaction(function () use ($item): void {
+            DB::table('storefront_settings')->where('id', 1)->lockForUpdate()->first();
+            $selected = ItemDetail::query()->where('status', true)
+                ->whereNotNull('img')->where('img', '!=', '')
+                ->whereHas('brand')->whereHas('product')->whereHas('model')
+                ->lockForUpdate()->find($item->id);
+            if (! $selected) {
+                throw ValidationException::withMessages([
+                    'item' => 'Choose an active spare part with a product image.',
+                ]);
+            }
+
+            DB::table('storefront_settings')->where('id', 1)->update([
+                'hero_item_id' => $selected->id, 'updated_at' => now(),
+            ]);
+        });
+
+        return response()->json(['hero_item_id' => $item->id]);
     }
 
     public function store(Request $request): JsonResponse
