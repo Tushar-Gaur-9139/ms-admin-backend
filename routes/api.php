@@ -11,6 +11,7 @@ use App\Http\Controllers\Api\ContactInquiryController;
 use App\Http\Controllers\Api\PaymentWebhookController;
 use App\Http\Controllers\Api\RoleManagementController;
 use App\Http\Controllers\Api\StoreAuthController;
+use App\Http\Controllers\Api\StoreCartController;
 use App\Http\Controllers\Api\StoreCatalogController;
 use App\Http\Controllers\Api\StoreOrderController;
 use Illuminate\Support\Facades\Route;
@@ -40,6 +41,7 @@ Route::prefix('v1')->group(function (): void {
         Route::post('/auth/register', [StoreAuthController::class, 'register'])->middleware('throttle:25,1,auth:');
         Route::post('/auth/login', [StoreAuthController::class, 'login'])->middleware('throttle:25,1,auth:');
         Route::get('/auth/me', [StoreAuthController::class, 'currentUser'])->middleware('auth:sanctum');
+        Route::put('/auth/me', [StoreAuthController::class, 'updateProfile'])->middleware(['auth:sanctum', 'throttle:60,1,general:']);
         Route::post('/auth/logout', [StoreAuthController::class, 'logout'])->middleware('auth:sanctum');
         Route::get('/orders', [StoreOrderController::class, 'index'])->middleware(['auth:sanctum', 'throttle:300,1,general:']);
         Route::post('/checkout', [StoreOrderController::class, 'checkout'])->middleware(['auth:sanctum', 'throttle:50,1,checkout:']);
@@ -49,6 +51,16 @@ Route::prefix('v1')->group(function (): void {
             ->middleware(['auth:sanctum', 'signed:relative', 'throttle:50,1,checkout:'])->name('store.orders.payment');
         Route::post('/contact', [ContactInquiryController::class, 'store'])->middleware('throttle:5,1,contact:');
         Route::get('/catalog', StoreCatalogController::class)->middleware('throttle:300,1,general:');
+        Route::get('/catalog/{itemId}/quote', [StoreCatalogController::class, 'quote'])->whereNumber('itemId')
+            ->middleware('throttle:300,1,general:');
+        Route::middleware(['throttle:300,1,general:'])->prefix('cart')->group(function (): void {
+            Route::get('/', [StoreCartController::class, 'index']);
+            Route::post('/items', [StoreCartController::class, 'store']);
+            Route::patch('/items/{itemId}', [StoreCartController::class, 'update'])->whereNumber('itemId');
+            Route::delete('/items/{itemId}', [StoreCartController::class, 'destroy'])->whereNumber('itemId');
+            Route::post('/merge', [StoreCartController::class, 'merge'])->middleware('auth:sanctum');
+            Route::delete('/', [StoreCartController::class, 'clear']);
+        });
         Route::post('/orders/{orderId}/payment/status', [StoreOrderController::class, 'refreshPayment'])->whereNumber('orderId')
             ->middleware(['auth:sanctum', 'signed:relative', 'throttle:30,1,payment-status:'])->name('store.orders.payment-status');
         Route::post('/customers/register', [StoreAuthController::class, 'register'])->middleware('throttle:25,1,auth:');

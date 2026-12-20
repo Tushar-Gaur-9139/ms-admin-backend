@@ -80,6 +80,58 @@ class StoreAuthController extends Controller
         return $this->profile($request, $user);
     }
 
+    public function updateProfile(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        abort_unless($user instanceof User && $user->canShop(), 403, 'This account cannot access the store.');
+        $customer = $user->customer;
+        abort_unless($customer instanceof Customer, 404, 'Customer profile not found.');
+
+        $request->merge(['email' => Str::lower(trim((string) $request->input('email')))]);
+        $request->merge(['phone' => Customer::localPhone($request->input('phone'))]);
+
+        $isB2b = $customer->customer_type === 'b2b';
+        $data = $request->validate([
+            'name' => ['required', 'string', 'min:2', 'max:255'],
+            'email' => [
+                'bail', 'required', 'email:rfc', 'max:255',
+                Rule::unique('users', 'email')->ignore($user->id),
+                Rule::unique('customers', 'active_email')->ignore($customer->id),
+            ],
+            'phone' => [
+                'bail', 'required', 'string', 'regex:/^[6-9][0-9]{9}$/',
+                Rule::unique('customers', 'active_phone')->ignore($customer->id),
+            ],
+            'business_name' => [$isB2b ? 'required' : 'nullable', 'string', 'max:255'],
+            'gst_number' => ['nullable', 'string', 'max:20'],
+            'address_line1' => ['nullable', 'string', 'max:255'],
+            'city' => ['nullable', 'string', 'max:100'],
+            'state' => ['nullable', 'string', 'max:100'],
+            'pincode' => ['nullable', 'string', 'regex:/^[0-9]{6}$/'],
+        ], Customer::DUPLICATE_MESSAGES);
+
+        DB::transaction(function () use ($user, $customer, $data, $isB2b): void {
+            $user->update([
+                'name' => $data['name'],
+                'email' => $data['email'],
+            ]);
+
+            $customer->update([
+                'name' => $data['name'],
+                'email' => $data['email'],
+                'phone' => $data['phone'],
+                'business_name' => $isB2b ? ($data['business_name'] ?? $customer->business_name) : $customer->business_name,
+                'gst_number' => $isB2b ? ($data['gst_number'] ?? null) : $customer->gst_number,
+                'address_line1' => $data['address_line1'] ?? null,
+                'city' => $data['city'] ?? null,
+                'state' => $data['state'] ?? null,
+                'pincode' => $data['pincode'] ?? null,
+            ]);
+        });
+
+        return $this->profile($request, $user->refresh());
+    }
+
     public function logout(Request $request): JsonResponse
     {
         Auth::guard('web')->logout();
