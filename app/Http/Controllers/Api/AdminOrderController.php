@@ -30,7 +30,7 @@ class AdminOrderController extends Controller
     {
         $user = $this->authorizeOrders($request);
 
-        return response()->json(['lines' => $this->cartLines($user, $customer)]);
+        return response()->json(['lines' => $this->cartLines($customer)]);
     }
 
     public function adjustCart(Request $request, Customer $customer): JsonResponse
@@ -43,8 +43,9 @@ class AdminOrderController extends Controller
 
         $lines = DB::transaction(function () use ($user, $customer, $data): Collection {
             $this->lockCartOwner($user, $customer);
-            $cart = $this->cartQuery($user, $customer)->where('item_id', $data['item_id']);
-            $quantity = max(0, (int) $cart->value('quantity') + (int) $data['change']);
+            $cart = $this->cartQuery($customer)->where('item_detail_id', $data['item_id']);
+            $existing = (clone $cart)->lockForUpdate()->first();
+            $quantity = max(0, (int) ($existing?->quantity ?? 0) + (int) $data['change']);
 
             if ($data['change'] > 0) {
                 $item = ItemDetail::query()->lockForUpdate()->find($data['item_id']);
@@ -53,15 +54,22 @@ class AdminOrderController extends Controller
 
             if ($quantity === 0) {
                 $cart->delete();
+            } elseif ($existing) {
+                DB::table('customer_cart_items')
+                    ->where('id', $existing->id)
+                    ->update(['quantity' => $quantity, 'updated_at' => now('UTC')]);
             } else {
-                DB::table('admin_cart_items')->updateOrInsert([
-                    'user_id' => $user->id,
+                DB::table('customer_cart_items')->insert([
                     'customer_id' => $customer->id,
-                    'item_id' => $data['item_id'],
-                ], ['quantity' => $quantity]);
+                    'guest_token' => null,
+                    'item_detail_id' => $data['item_id'],
+                    'quantity' => $quantity,
+                    'created_at' => now('UTC'),
+                    'updated_at' => now('UTC'),
+                ]);
             }
 
-            return $this->cartLines($user, $customer);
+            return $this->cartLines($customer);
         }, 3);
 
         return response()->json(['lines' => $lines]);
@@ -73,9 +81,9 @@ class AdminOrderController extends Controller
 
         $lines = DB::transaction(function () use ($user, $customer, $itemId): Collection {
             $this->lockCartOwner($user, $customer);
-            $this->cartQuery($user, $customer)->where('item_id', $itemId)->delete();
+            $this->cartQuery($customer)->where('item_detail_id', $itemId)->delete();
 
-            return $this->cartLines($user, $customer);
+            return $this->cartLines($customer);
         }, 3);
 
         return response()->json(['lines' => $lines]);
@@ -106,10 +114,10 @@ class AdminOrderController extends Controller
                 throw ValidationException::withMessages(['customer' => 'This customer is inactive.']);
             }
 
-            $cart = $this->cartQuery($user, $customer);
+            $cart = $this->cartQuery($customer);
             $quantities = isset($data['item_id'])
                 ? collect([(int) $data['item_id'] => 1])
-                : (clone $cart)->pluck('quantity', 'item_id');
+                : (clone $cart)->pluck('quantity', 'item_detail_id');
 
             if ($quantities->isEmpty()) {
                 throw ValidationException::withMessages(['cart' => 'Add an item before placing an order.']);
@@ -131,7 +139,7 @@ class AdminOrderController extends Controller
         return response()->json([
             'message' => 'Order placed successfully.',
             'order' => $order,
-            'lines' => $this->cartLines($user, $customer),
+            'lines' => $this->cartLines($customer),
         ]);
     }
 
@@ -283,9 +291,11 @@ class AdminOrderController extends Controller
         return Customer::query()->lockForUpdate()->findOrFail($customer->id);
     }
 
-    private function cartQuery(User $user, Customer $customer): Builder
+    private function cartQuery(Customer $customer): Builder
     {
-        return DB::table('admin_cart_items')->where('user_id', $user->id)->where('customer_id', $customer->id);
+        return DB::table('customer_cart_items')
+            ->where('customer_id', $customer->id)
+            ->whereNull('guest_token');
     }
 
     private function ordersQuery(User $user, Customer $customer): Builder
@@ -293,18 +303,18 @@ class AdminOrderController extends Controller
         return DB::table('admin_orders')->where('user_id', $user->id)->where('customer_id', $customer->id);
     }
 
-    private function cartLines(User $user, Customer $customer): Collection
+    private function cartLines(Customer $customer): Collection
     {
-        $rows = $this->cartQuery($user, $customer)->orderBy('id')->get();
-        $items = ItemDetail::withTrashed()->whereKey($rows->pluck('item_id')->all())->get()->keyBy('id');
+        $rows = $this->cartQuery($customer)->orderBy('id')->get();
+        $items = ItemDetail::withTrashed()->whereKey($rows->pluck('item_detail_id')->all())->get()->keyBy('id');
 
         return $rows->map(function (object $row) use ($items): array {
-            $item = $items->get($row->item_id);
+            $item = $items->get($row->item_detail_id);
 
             return [
                 'quantity' => (int) $row->quantity,
                 'item' => [
-                    'id' => (int) $row->item_id,
+                    'id' => (int) $row->item_detail_id,
                     'name' => $item?->name ?? 'Unavailable item',
                     'sku' => $item?->sku,
                     'sell_price' => $item?->sell_price ?? '0.00',

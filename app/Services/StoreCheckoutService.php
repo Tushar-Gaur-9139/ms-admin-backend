@@ -41,6 +41,9 @@ class StoreCheckoutService
                     'delivery_address' => json_encode($details, JSON_THROW_ON_ERROR),
                 ]);
                 DB::table('store_checkouts')->where('request_id', $requestId)->update(['order_id' => $order->id]);
+                if ($data['order_mode'] === 'cart') {
+                    DB::table('customer_cart_items')->where('customer_id', $customer->id)->delete();
+                }
 
                 return $order;
             }, 3);

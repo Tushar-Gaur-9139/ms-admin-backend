@@ -87,6 +87,7 @@ class StoreOrderController extends Controller
             'payment_details' => $payment['status_details'] ?? PaymentStatusDetails::forPayment(['status' => 'unpaid', 'balance_due' => $total]),
             'payment_activity' => $payment['activity'] ?? [],
             'refunds' => $payment['refunds'] ?? [],
+            'delivery_address' => $order->delivery_address ? json_decode($order->delivery_address, true) : null,
             'tracking_url' => $this->tracking->link($order->id),
             'timeline' => $this->tracking->timeline($order, $this->tracking->histories([$order->id])->get($order->id, collect())),
             'receipt_url' => URL::signedRoute('store.orders.show', ['orderId' => $order->id], absolute: false),
